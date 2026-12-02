@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="4.4.2"
+APP_VERSION="5.0.0"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -281,7 +281,7 @@ package main
 //
 // 转发（v4.4）：
 //   - 纯转发。ReverseProxy 直接写回客户端，不在热路径逐块计数。
-//   - 复制缓冲与传输缓冲 128KB；FlushInterval 100ms，兼顾视频实时与开销。
+//   - 复制缓冲与传输缓冲 256KB；FlushInterval 动态（白天15ms，晚高峰自适应），兼顾视频实时与开销。
 //   - HTTP/1.1、DNS 校验后固定上游 IP；连接池与 TCP 窗口按媒体场景调大。
 //   - 实时网速优先用 iptables cgroup + connmark，只统计本服务流量。
 //
@@ -1033,8 +1033,8 @@ func dialPinned(ctx context.Context, network, addr string) (net.Conn, error) {
 		Control: func(network, address string, c syscall.RawConn) error {
 			return c.Control(func(fd uintptr) {
 				// 加大 socket 缓冲，减少高码率视频时的内核排队
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 512*1024)
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 512*1024)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 1024*1024)
+				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1024*1024)
 			})
 		},
 	}
@@ -6753,7 +6753,7 @@ func (s *switchTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 // bufferPool：固定 128KB 缓冲区复用，降低视频转发时的 GC 压力。
 type bufferPool struct{ pool sync.Pool }
 
-const proxyBufSize = 128 * 1024
+const proxyBufSize = 256 * 1024
 
 func (b *bufferPool) Get() []byte {
 	if v := b.pool.Get(); v != nil {
@@ -6782,7 +6782,9 @@ func newTransport() *http.Transport {
 		// v4.3.0：保留经过实测取向的 HTTP/1.1 媒体转发策略；上游 HTTP/2 在高 RTT/丢包链路下所有流挤在一条 TCP 连接里，
 		// 队头阻塞会让大流量播放反而变慢；媒体转发场景 HTTP/1.1 多连接并行更快。
 		// 32K 读写缓冲保留（降低系统调用次数）。
-		ForceAttemptHTTP2: false, ReadBufferSize: 128 << 10, WriteBufferSize: 128 << 10,
+		ForceAttemptHTTP2: false,
+		ReadBufferSize:  256 << 10,
+		WriteBufferSize: 256 << 10,
 		MaxIdleConns: 2048, MaxIdleConnsPerHost: 256, IdleConnTimeout: 180 * time.Second,
 		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 180 * time.Second, ExpectContinueTimeout: 1 * time.Second,
 		MaxResponseHeaderBytes: 1 << 20,
@@ -6807,12 +6809,133 @@ func rewriteOriginHeaders(out *http.Request, scheme, host string) {
 	}
 }
 
+
+// ---------- 动态 FlushInterval（白天固定，晚高峰自适应） ----------
+var (
+	globalProxy   *httputil.ReverseProxy
+	flushMu       sync.Mutex
+)
+
+// 北京时间 19:00-23:00 为晚高峰
+func isEveningPeak() bool {
+	h := nowBeijing().Hour()
+	return h >= 19 && h < 23
+}
+
+// 根据当前网速返回合适的 FlushInterval（仅高峰时自适应）
+func currentFlushInterval() time.Duration {
+	if !isEveningPeak() {
+		return 15 * time.Millisecond
+	}
+	// 高峰期根据实时下行速度（客户端看到的速度）自适应
+	spd := getNetSpeed()
+	bps := spd.TxBps // 本进程发给客户端的速度
+	switch {
+	case bps >= 12*1024*1024: // >=12MB/s
+		return 15 * time.Millisecond
+	case bps >= 8*1024*1024: // 8-12MB/s
+		return 25 * time.Millisecond
+	case bps >= 5*1024*1024: // 5-8MB/s
+		return 35 * time.Millisecond
+	default: // <5MB/s
+		return 50 * time.Millisecond
+	}
+}
+
+func applyFlushInterval() {
+	flushMu.Lock()
+	defer flushMu.Unlock()
+	if globalProxy != nil {
+		globalProxy.FlushInterval = currentFlushInterval()
+	}
+}
+
+
+// ---------- 长期运行自动维护（防止越跑越慢） ----------
+const (
+	maxIPsPerDay   = 2000
+	maxHostsPerDay = 500
+	maxUARawPerDay = 200
+	keepDays       = 14 // 只保留最近 14 天详细统计
+)
+
+func pruneMap(m map[string]int64, max int) {
+	if len(m) <= max {
+		return
+	}
+	type kv struct {
+		k string
+		v int64
+	}
+	list := make([]kv, 0, len(m))
+	for k, v := range m {
+		list = append(list, kv{k, v})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].v < list[j].v })
+	for i := 0; i < len(list)-max; i++ {
+		delete(m, list[i].k)
+	}
+}
+
+func pruneDayStat(d *DayStat) {
+	if d == nil {
+		return
+	}
+	pruneMap(d.IPs, maxIPsPerDay)
+	pruneMap(d.IPBytes, maxIPsPerDay)
+	pruneMap(d.IPUpBytes, maxIPsPerDay)
+	pruneMap(d.IPDownBytes, maxIPsPerDay)
+	pruneMap(d.Hosts, maxHostsPerDay)
+	pruneMap(d.UARaw, maxUARawPerDay)
+}
+
+func startAutoMaintenance() {
+	go func() {
+		ticker := time.NewTicker(30 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			// 清理内存中的按日统计
+			statsMu.Lock()
+			now := nowBeijing()
+			cutoff := now.AddDate(0, 0, -keepDays).Format("2006-01-02")
+			for day, st := range stats.Daily {
+				if day < cutoff {
+					delete(stats.Daily, day)
+					continue
+				}
+				pruneDayStat(st)
+			}
+			// 也限制全局 IP 统计
+			pruneMap(stats.IPCounts, 5000)
+			pruneMap(stats.IPBytes, 5000)
+			statsMu.Unlock()
+
+			// 内存偏高时主动 GC
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			if m.Alloc > 150*1024*1024 { // >150MB
+				runtime.GC()
+			}
+		}
+	}()
+}
+
+func startFlushAdapter() {
+	go func() {
+		ticker := time.NewTicker(20 * time.Second)
+		defer ticker.Stop()
+		for range ticker.C {
+			applyFlushInterval()
+		}
+	}()
+}
+
 // buildProxy 构造反向代理。请求经判定链放行后，由它转发到路径中指定的上游。
 // 支持 http/https、查询参数、WebSocket；会统计上下行流量。
-// FlushInterval=100ms：视频等流式响应定期刷新，避免积压；又不会像 -1 那样每次写入都刷，降低开销。
+// FlushInterval=20ms：视频等流式响应定期刷新，避免积压；又不会像 -1 那样每次写入都刷，降低开销。
 func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
-	return &httputil.ReverseProxy{
-		Transport: tr, FlushInterval: 100 * time.Millisecond, BufferPool: proxyBufPool,
+	p := &httputil.ReverseProxy{
+		Transport: tr, FlushInterval: currentFlushInterval(), BufferPool: proxyBufPool,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			t, ok := pr.In.Context().Value(targetCtxKey{}).(*url.URL)
 			if !ok || t == nil {
@@ -6877,6 +7000,8 @@ func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
 				errPageCtx{Code: "upstream", Label: "上游服务连接失败", Tips: tips, Tech: tech})
 		},
 	}
+	globalProxy = p
+	return p
 }
 
 type adminConfigResp struct {
@@ -8221,6 +8346,8 @@ func runServer(port int, adminUser, adminPass, dbFile string) {
 	defer saveStatsOnce()
 
 	proxy := buildProxy(proxyTr)
+	startFlushAdapter()
+	startAutoMaintenance()
 	proxyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/favicon.ico" || r.URL.Path == "/favicon.png" || r.URL.Path == "/favicon.svg" {
 			redirectIcon(w, r, iconFaviconURL)
