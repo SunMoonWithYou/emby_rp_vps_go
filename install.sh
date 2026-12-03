@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.0.6"
+APP_VERSION="5.1.0"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -4168,6 +4168,19 @@ func serveSpeedTest(w http.ResponseWriter, r *http.Request) {
 			errPageCtx{Tips: []string{"请联系服务提供者重新生成链接，并完整复制地址（不要漏掉末尾的令牌）。"}})
 		return
 	}
+	// 轻量延迟探测：只验证浏览器到本 VPS 的 HTTP 往返，不传输测速文件。
+	if strings.HasSuffix(rest, "/ping") {
+		tok := strings.TrimSuffix(rest, "/ping")
+		if v, ok := speedTokens.Load(tok); !ok || v.(*speedToken).Uses.Load() > int64(v.(*speedToken).MaxUses) || speedTokenExpired(v.(*speedToken)) {
+			http.Error(w, "链接已失效", http.StatusGone)
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	if strings.HasSuffix(rest, "/dl") {
 		tok := strings.TrimSuffix(rest, "/dl")
 		if v, ok := speedTokens.Load(tok); !ok || v.(*speedToken).Uses.Load() > int64(v.(*speedToken).MaxUses) || speedTokenExpired(v.(*speedToken)) {
@@ -4215,8 +4228,8 @@ func serveSpeedTest(w http.ResponseWriter, r *http.Request) {
 		for {
 			m, err := body.Read(buf)
 			if m > 0 {
+				// 测速上传只计入本次测速确认字节，不混入 Emby 代理流量统计。
 				n += int64(m)
-				traffic.up.Add(int64(m))
 			}
 			if err != nil {
 				break
@@ -4293,94 +4306,76 @@ func serveSpeedTest(w http.ResponseWriter, r *http.Request) {
 
 const speedtestHTML = `<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>测速</title><style>
+<title>网速测试</title><style>
 *{box-sizing:border-box;margin:0;padding:0}
-:root{--bg:#f8fafc;--card:#fff;--bd:#e2e8f0;--t:#0f172a;--t2:#475569;--t3:#94a3b8;--p:#3b82f6;--pd:#2563eb;--ps:#eff6ff;--ok:#10b981;--r:16px}
-body{min-height:100dvh;background:linear-gradient(180deg,#f0f7ff 0%,var(--bg) 60%);color:var(--t);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:24px;padding:44px 40px;max-width:480px;width:100%;box-shadow:0 8px 40px -8px rgba(15,23,42,.10);text-align:center}
-.gauge{position:relative;width:240px;height:240px;margin:0 auto}
-.gauge svg{transform:rotate(-90deg)}
-.gauge .track{stroke:#eef2f7}
-.gauge .bar{stroke:var(--p);stroke-linecap:round;transition:stroke-dashoffset .25s ease,stroke .3s}
-.gauge .txt{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center}
-.gauge .val{font-size:44px;font-weight:800;letter-spacing:-1px;font-variant-numeric:tabular-nums;line-height:1.05}
-.gauge .unit{font-size:13px;color:var(--t3);margin-top:2px}
-.phase{margin-top:22px;font-size:14px;font-weight:600;color:var(--t2);min-height:22px}
-.sub{font-size:12.5px;color:var(--t3);margin-top:4px;min-height:18px}
-.btn{margin-top:28px;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:13px 34px;border-radius:12px;font-size:15px;font-weight:600;cursor:pointer;border:0;color:#fff;background:var(--p);box-shadow:0 4px 14px rgba(59,130,246,.35);transition:.2s;font-family:inherit}
-.btn:hover{background:var(--pd)}
-.btn:disabled{opacity:.5;cursor:default;box-shadow:none}
-.foot{margin-top:26px;font-size:12px;color:var(--t3)}
-.grade{display:inline-block;padding:3px 12px;border-radius:99px;font-size:12.5px;font-weight:600;margin-top:10px}
-.g-g{background:#ecfdf5;color:var(--ok)}.g-m{background:#fffbeb;color:#d97706}.g-b{background:#fef2f2;color:#ef4444}
-.done{margin-top:14px}
-.dt{font-size:14px;font-weight:600;color:var(--t2)}
-.dico{width:52px;height:52px;border-radius:50%;background:var(--ok);display:flex;align-items:center;justify-content:center;margin:0 auto 14px;box-shadow:0 6px 20px rgba(16,185,129,.35);animation:pop .45s cubic-bezier(.34,1.56,.64,1)}
-@keyframes pop{0%{transform:scale(.3);opacity:0}100%{transform:scale(1);opacity:1}}
-.srow{display:flex;justify-content:center;gap:56px;margin-top:18px}
-.sc .sl{font-size:12.5px;font-weight:700;letter-spacing:.4px;color:var(--t2);display:flex;align-items:center;gap:6px;justify-content:center}
-.sc .sl .u{font-weight:400;color:var(--t3)}
-.sc .sv{font-size:42px;font-weight:700;letter-spacing:-1px;font-variant-numeric:tabular-nums;line-height:1.15;margin-top:4px}
-.sc .sv.d{color:var(--pd)}.sc .sv.u{color:var(--ok)}
-.smini{display:flex;justify-content:center;gap:28px;margin-top:14px;font-size:13px;color:var(--t3)}
-.smini b{color:var(--t);font-weight:600;font-variant-numeric:tabular-nums}
-.ic{display:inline-flex;width:16px;height:16px;border-radius:50%;align-items:center;justify-content:center;vertical-align:-3px;margin-right:4px}
-.ic svg{width:9px;height:9px}
-.ic-red{background:#fee2e2}.ic-red svg path{stroke:#ef4444}
-.ic-green{background:#d1fae5}.ic-green svg path{stroke:#10b981}
-</style></head><body><div class="card">
-<div class="gauge" id="gauge">
-<svg width="240" height="240" viewBox="0 0 240 240">
-<circle class="track" cx="120" cy="120" r="104" fill="none" stroke-width="14"/>
-<circle class="bar" id="gbar" cx="120" cy="120" r="104" fill="none" stroke-width="14" stroke-dasharray="653.4" stroke-dashoffset="653.4"/>
-</svg>
-<div class="txt"><div class="val" id="gval">--</div><div class="unit" id="gunit">Mbps</div></div>
-</div>
+:root{--t:#1f2937;--t2:#4b5563;--t3:#9aa5b5;--line:#eceff3;--p:#2563eb;--ok:#059669;--warn:#d97706;--d:#dc2626}
+html,body{height:100%}
+body{background:#fff;color:var(--t);font:15px/1.6 -apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:24px;text-align:center}
+.phase{font-size:18px;font-weight:800;color:#374151;min-height:27px}
+.num{position:relative;display:inline-block;margin-top:18px;color:#d6dbe3;transition:color .5s ease;white-space:nowrap}
+.num.done{color:#232a33}
+.num #gval{font-size:clamp(110px,26vw,185px);font-weight:750;letter-spacing:-4px;line-height:1;font-variant-numeric:tabular-nums}
+.num .unit{position:absolute;left:100%;bottom:0.14em;padding-left:14px;font-size:clamp(28px,6vw,42px);font-weight:750;letter-spacing:-1px;white-space:nowrap}
+@media(max-width:620px){.num .unit{position:static;display:block;padding-left:0;margin-top:10px;text-align:center}}
+.sub{font-size:12.5px;color:var(--t3);margin-top:16px;min-height:17px}
+.res{display:none;margin-top:42px}
+.res.on{display:flex}
+.res .ri{min-width:128px;padding:0 34px;text-align:center}
+.res .ri+.ri{border-left:1px solid var(--line)}
+@media(max-width:480px){.res .ri{min-width:0;padding:0 18px}}
+.res .ri .rl{font-size:13px;font-weight:700;color:#7c8798;letter-spacing:1px}
+.res .ri .rv{font-size:30px;font-weight:800;color:var(--t2);margin-top:6px;font-variant-numeric:tabular-nums;letter-spacing:-1px}
+.res .ri .ru{font-size:13px;font-weight:600;color:var(--t3);margin-left:3px;letter-spacing:0}
+.btn{margin-top:48px;display:inline-flex;align-items:center;padding:11px 36px;border-radius:99px;font-size:14.5px;font-weight:600;cursor:pointer;background:#fff;border:1px solid #d8dee7;color:#5b6572;transition:.2s;font-family:inherit}
+.btn:hover:not(:disabled){border-color:var(--p);color:var(--p)}
+.btn:disabled{opacity:.5;cursor:default}
+.grade{display:inline-block;padding:2px 11px;border-radius:99px;font-size:12px;font-weight:700;vertical-align:middle;margin-left:8px}
+.g-g{background:#ecfdf5;color:var(--ok)}.g-m{background:#fffbeb;color:var(--warn)}.g-b{background:#fef2f2;color:var(--d)}
+.foot{position:fixed;right:20px;bottom:14px;font-size:11px;color:#a8b1bf;letter-spacing:.3px}
+</style></head><body>
 <div class="phase" id="phase">准备就绪</div>
+<div class="num" id="num"><span id="gval">--</span><span class="unit" id="gunit">Mbps</span></div>
 <div class="sub" id="sub"></div>
-<div class="done" id="done" style="display:none">
-<div class="dico"><svg width="26" height="26" viewBox="0 0 24 24" fill="none"><path d="M4 12.5l5 5L20 6.5" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></div>
-<div class="dt">测速完成 · 结果已记录 <span class="grade" id="dGrade" style="margin-top:0"></span></div>
-<div class="srow">
-<div class="sc"><div class="sl"><span class="ic ic-red"><svg viewBox="0 0 10 10" fill="none"><path d="M5 1v6M2.5 4.5L5 7l2.5-2.5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>DOWNLOAD <span class="u">Mbps</span></div><div class="sv d" id="sDown">-</div></div>
-<div class="sc"><div class="sl"><span class="ic ic-green"><svg viewBox="0 0 10 10" fill="none"><path d="M5 9V3M2.5 5.5L5 3l2.5 2.5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>UPLOAD <span class="u">Mbps</span></div><div class="sv u" id="sUp">-</div></div>
-</div>
-<div class="smini"><span><span class="ic ic-red"><svg viewBox="0 0 10 10" fill="none"><path d="M5 1v6M2.5 4.5L5 7l2.5-2.5" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></span>Ping <b id="sPing">-</b> ms</span><span><span class="ic ic-green"><svg viewBox="0 0 10 10" fill="none"><path d="M2 5h6M5 2v6" stroke-width="1.4" stroke-linecap="round"/></svg></span>抖动 <b id="sJit">-</b> ms</span></div>
+<div class="res" id="res">
+<div class="ri"><div class="rl">延迟</div><div class="rv"><span id="sPing">-</span><span class="ru">ms</span></div></div>
+<div class="ri"><div class="rl">抖动</div><div class="rv"><span id="sJit">-</span><span class="ru">ms</span></div></div>
+<div class="ri"><div class="rl">上传</div><div class="rv"><span id="sUp">-</span><span class="ru">Mbps</span></div></div>
 </div>
 <button class="btn" id="go">开始测速</button>
 <div class="foot">本页占用 1 次测速次数 · 结果仅供参考</div>
-</div>
 <script>
-const TOKEN='__TOKEN__', DL='/speed/'+TOKEN+'/dl';
-const CIRC=653.4, MAX_DISPLAY=1000;
+const TOKEN='__TOKEN__', DL='/speed/'+TOKEN+'/dl', PING='/speed/'+TOKEN+'/ping';
 const $=id=>document.getElementById(id);
 let running=false;
 function setGauge(mbps){
-  const pct=Math.min(1,mbps/MAX_DISPLAY);
-  $('gbar').style.strokeDashoffset=CIRC*(1-pct*0.75);
   $('gval').textContent=mbps>=100?Math.round(mbps):mbps.toFixed(1);
 }
 function grade(m){return m>=200?['g-g','极佳']:m>=50?['g-g','良好']:m>=20?['g-m','一般']:['g-b','较差']}
 async function pingTest(){
   const times=[];
-  for(let i=0;i<4;i++){
+  // 8 次轻量 HTTP 往返，复用连接；不下载测速文件，不占用明显带宽。
+  for(let i=0;i<8;i++){
     const t0=performance.now();
     const ac=new AbortController();
     const to=setTimeout(()=>ac.abort(), 3000);
     try{
-      await fetch(DL+'?size=1&t='+Math.random(),{cache:'no-store',signal:ac.signal});
+      const resp=await fetch(PING+'?t='+Date.now()+'-'+i,{cache:'no-store',signal:ac.signal});
+      if(!resp.ok) throw new Error('延迟探测 HTTP '+resp.status);
       times.push(performance.now()-t0);
     }catch(e){
-      if(e.name!=='AbortError') throw e;
-      times.push(3000);
+      if(e.name==='AbortError') times.push(3000);
+      else throw e;
     }finally{ clearTimeout(to); }
   }
-  times.sort((a,b)=>a-b);
-  return {ping:Math.round(times[0]), jit:Math.round(Math.max(0, times[2]-times[0]))};
+  const sorted=times.slice().sort((a,b)=>a-b);
+  const mid=(sorted[3]+sorted[4])/2;
+  let diffs=0;
+  for(let i=1;i<times.length;i++) diffs+=Math.abs(times[i]-times[i-1]);
+  return {ping:mid, jit:diffs/(times.length-1)};
 }
 async function downTest(seconds){
-  const deadline=performance.now()+seconds*1000;
-  let bytes=0, winBytes=0, winT0=performance.now(), live=0, peak=0, downErr=null;
+  const started=performance.now(), deadline=started+seconds*1000;
+  let bytes=0, winBytes=0, winT0=started, live=0, peak=0, downErr=null;
   const ac=new AbortController();
   const hardStop=setTimeout(()=>ac.abort(), seconds*1000+800);
   try{
@@ -4417,77 +4412,79 @@ async function downTest(seconds){
     if(/410/.test(msg)) throw new Error('链接已失效，请重新生成测速链接');
     throw new Error(msg);
   }
-  const secs=Math.min(seconds, (performance.now()-(deadline-seconds*1000))/1000);
+  const secs=Math.max(0.001, (performance.now()-started)/1000);
   return {mbps:bytes*8/secs/1e6, peak};
 }
 
 async function upTest(seconds){
-  const t0=performance.now(), deadline=t0+seconds*1000;
-  const chunk=new Uint8Array(2*1048576);
+  const started=performance.now(), deadline=started+seconds*1000;
+  const chunk=new Uint8Array(1*1048576);
   for(let off=0;off<chunk.length;off+=65536){
     crypto.getRandomValues(chunk.subarray(off,Math.min(off+65536,chunk.length)));
   }
-  let upErr=null, total=0, stopped=false;
-  const active=[];
-  const send=()=>new Promise((res)=>{
-    if(stopped || performance.now()>=deadline){ res(); return; }
+  let total=0, upErr=null, stopped=false;
+  const send=()=>new Promise((resolve,reject)=>{
     const xhr=new XMLHttpRequest();
-    xhr._last=0;
-    xhr.timeout=seconds*1000+2000;
+    xhr.timeout=12000;
     xhr.open('POST','/speed/'+TOKEN+'/up');
     xhr.setRequestHeader('Content-Type','application/octet-stream');
-    xhr.upload.onprogress=e=>{
-      total+=e.loaded-xhr._last; xhr._last=e.loaded;
-      if(performance.now()>=deadline){ try{xhr.abort()}catch(e){} }
+    xhr.onload=()=>{
+      if(xhr.status!==200){ reject(new Error('上传确认 HTTP '+xhr.status)); return; }
+      try{
+        const data=JSON.parse(xhr.responseText);
+        const received=Number(data.received);
+        if(!Number.isFinite(received)||received<=0){ reject(new Error('VPS 未确认收到上传数据')); return; }
+        resolve(received);
+      }catch(e){ reject(new Error('VPS 上传确认数据无效')); }
     };
-    const fin=()=>{ xhr._last=0; res(); };
-    xhr.onload=fin; xhr.onerror=fin; xhr.ontimeout=fin; xhr.onabort=fin;
-    active.push(xhr);
+    xhr.onerror=()=>reject(new Error('上传连接失败'));
+    xhr.ontimeout=()=>reject(new Error('上传请求超时'));
+    xhr.onabort=()=>resolve(0);
     xhr.send(chunk);
   });
   const worker=async()=>{
-    while(!stopped && !upErr && performance.now()<deadline){
-      try{ await send(); }catch(e){ if(!upErr)upErr=e.message||'网络错误'; }
-      if(performance.now()>=deadline) break;
+    while(!stopped && performance.now()<deadline){
+      try{
+        const received=await send();
+        total+=received;
+        const elapsed=Math.max(0.001,(performance.now()-started)/1000);
+        setGauge(total*8/elapsed/1e6);
+      }catch(e){ if(!upErr)upErr=e.message||'上传失败'; break; }
     }
   };
-  const meter=setInterval(()=>{
-    const el=(performance.now()-t0)/1000;
-    if(el>0) setGauge(total*8/el/1e6);
-    if(performance.now()>=deadline && !stopped){
-      stopped=true;
-      active.forEach(x=>{ try{x.abort()}catch(e){} });
-    }
-  },200);
-  await worker();
+  const workers=[worker(),worker(),worker()];
+  const wait=Math.max(0,deadline-performance.now());
+  await new Promise(resolve=>setTimeout(resolve,wait));
   stopped=true;
-  active.forEach(x=>{ try{x.abort()}catch(e){} });
-  clearInterval(meter);
-  const secs=Math.min(seconds, (performance.now()-t0)/1000);
+  await Promise.all(workers);
+  const secs=Math.max(0.001,(performance.now()-started)/1000);
   if(total===0){
-    const msg=upErr||'未发出数据';
+    const msg=upErr||'VPS 未确认收到上传数据';
     if(/410/.test(msg)) throw new Error('链接已失效，请重新生成测速链接');
     throw new Error(msg);
   }
   return {mbps:total*8/secs/1e6};
 }
-$('go').addEventListener('click',async()=>{
+async function startTest(){
   if(running)return; running=true;
-  $('go').disabled=true; $('done').style.display='none';
-  $('gauge').style.display=''; $('phase').style.display=''; $('sub').style.display='';
-  $('gbar').style.stroke='var(--p)';
-  const OVERALL_MS = 28000; // 总超时：延迟+下载+上传 合计不超过 28 秒
+  $('go').style.display='none';
+  $('res').classList.remove('on');
+  $('num').classList.remove('done');
+  $('gunit').textContent='Mbps'; $('gval').textContent='--';
+  $('sUp').textContent='-'; $('sPing').textContent='-'; $('sJit').textContent='-';
+  const OVERALL_MS = 38000; // 总超时：延迟+下载+上传及上传确认合计不超过 38 秒
   let overallTimer=null, aborted=false;
   const overallAc=new AbortController();
   try{
     const overallPromise=new Promise((_,rej)=>{
-      overallTimer=setTimeout(()=>{ aborted=true; overallAc.abort(); rej(new Error('测速超时（超过 28 秒），已自动停止')); }, OVERALL_MS);
+      overallTimer=setTimeout(()=>{ aborted=true; overallAc.abort(); rej(new Error('测速超时（超过 38 秒），已自动停止')); }, OVERALL_MS);
     });
     const run=async()=>{
-      $('phase').textContent='正在测延迟…'; $('sub').textContent='最多 3 秒'; setGauge(0);
+      $('phase').textContent='正在测量延迟…'; $('sub').textContent='8 次轻量 HTTP 探测';
       const {ping,jit}=await pingTest();
       if(aborted) throw new Error('已超时');
-      $('phase').textContent='正在测下载…'; $('sub').textContent='单线程下载，最多 10 秒';
+      $('sPing').textContent=Math.round(ping); $('sJit').textContent=Math.round(jit);
+      $('phase').textContent='正在测下载…'; $('sub').textContent='下载 VPS 数据，最多 10 秒';
       const t0=performance.now();
       const timer=setInterval(()=>{
         const el=(performance.now()-t0)/1000;
@@ -4497,31 +4494,31 @@ $('go').addEventListener('click',async()=>{
       try{ const r=await downTest(10); mbps=r.mbps; }finally{ clearInterval(timer); }
       if(aborted) throw new Error('已超时');
       setGauge(mbps);
-      $('phase').textContent='正在测上传…'; $('sub').textContent='单线程上传，最多 8 秒';
+      $('phase').textContent='正在测上传…'; $('sub').textContent='上传到 VPS，按服务器确认收到的数据计算，最多 8 秒';
       const {mbps:upMbps}=await upTest(8);
       if(aborted) throw new Error('已超时');
       const [gc,gt]=grade(mbps);
-      $('gbar').style.stroke=gc==='g-g'?'var(--ok)':gc==='g-m'?'#f59e0b':'var(--d)';
+      setGauge(mbps);
+      $('num').classList.add('done');
       $('phase').innerHTML='测速完成 <span class="grade '+gc+'">'+gt+'</span>';
       $('sub').textContent='';
+      $('sUp').textContent=upMbps>=100?Math.round(upMbps).toString():upMbps.toFixed(2);
+      $('res').classList.add('on');
       const rac=new AbortController();
       const rto=setTimeout(()=>rac.abort(), 4000);
       try{ await fetch('/speed/'+TOKEN+'/report',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ping:ping,jitter:jit,down:mbps,up:upMbps}),signal:rac.signal}); }catch(e){} finally{ clearTimeout(rto); }
-      $('gauge').style.display='none'; $('phase').style.display='none'; $('sub').style.display='none';
-      $('dGrade').className='grade '+gc; $('dGrade').textContent=gt;
-      const fmt=v=>v>=100?Math.round(v).toString():v.toFixed(2);
-      $('sDown').textContent=fmt(mbps); $('sUp').textContent=fmt(upMbps);
-      $('sPing').textContent=Math.round(ping); $('sJit').textContent=Math.round(jit);
-      $('done').style.display='block';
     };
     await Promise.race([run(), overallPromise]);
   }catch(e){
     $('phase').textContent='测速失败'; $('sub').textContent=(e&&e.message)||'网络错误或超时';
   }finally{
     if(overallTimer) clearTimeout(overallTimer);
-    $('go').disabled=false; $('go').textContent='再测一次'; running=false;
+    $('go').style.display=''; $('go').textContent='重新测速'; running=false;
   }
-});
+}
+$('go').addEventListener('click',startTest);
+// 与 fast.com 一致：打开页面后自动开始测速（打开页面即已消耗 1 次测速次数）
+setTimeout(startTest, 400);
 </script></body></html>`
 
 var wsUpgrader = websocket.Upgrader{
@@ -10789,7 +10786,7 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
 
   <div class="card" style="margin-bottom:0">
     <div class="ch"><div><h2 class="ct">测速结果</h2><div class="cd">最多保留最近 100 条 · 重启不丢失</div></div></div>
-    <div class="table-wrap"><table><thead><tr><th>时间</th><th>IP</th><th>延迟</th><th>抖动</th><th>下载</th><th>上传</th><th>评级</th></tr></thead><tbody id="spdResBody"></tbody></table></div>
+    <div class="table-wrap"><table><thead><tr><th>时间</th><th>IP</th><th>HTTP 延迟</th><th>抖动</th><th>下载</th><th>上传</th><th>评级</th></tr></thead><tbody id="spdResBody"></tbody></table></div>
   </div>
 </section>
 <section id="report" class="pg">
@@ -12768,7 +12765,7 @@ async function loadSpeedResults(){
     tb.innerHTML=items.map(it=>{
       const [gc,gt]=grade(it.down_mbps);
       const dt=(it.time||'').replace('T',' ').slice(0,19);
-      return `<tr><td data-label="时间">${esc(dt)}</td><td data-label="IP"><span class="cell-v mono ip-link" data-ip="${esc(it.ip)}" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600">${esc(it.ip)}</span></td><td data-label="延迟"><span class="cell-v">${it.ping_ms.toFixed(0)} ms</span></td><td data-label="抖动"><span class="cell-v">${it.jitter_ms.toFixed(0)} ms</span></td><td data-label="下载"><span class="cell-v"><b>${it.down_mbps>=100?Math.round(it.down_mbps):it.down_mbps.toFixed(1)}</b> Mbps</span></td><td data-label="上传"><span class="cell-v"><b>${it.up_mbps>=100?Math.round(it.up_mbps):(it.up_mbps||0).toFixed(1)}</b> Mbps</span></td><td data-label="评级"><span class="cell-v"><span class="grade ${gc}" style="margin-top:0">${gt}</span></span></td></tr>`;
+      return `<tr><td data-label="时间">${esc(dt)}</td><td data-label="IP"><span class="cell-v mono ip-link" data-ip="${esc(it.ip)}" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600">${esc(it.ip)}</span></td><td data-label="HTTP 延迟"><span class="cell-v">${it.ping_ms.toFixed(0)} ms</span></td><td data-label="抖动"><span class="cell-v">${it.jitter_ms.toFixed(0)} ms</span></td><td data-label="下载"><span class="cell-v"><b>${it.down_mbps>=100?Math.round(it.down_mbps):it.down_mbps.toFixed(1)}</b> Mbps</span></td><td data-label="上传"><span class="cell-v"><b>${it.up_mbps>=100?Math.round(it.up_mbps):(it.up_mbps||0).toFixed(1)}</b> Mbps</span></td><td data-label="评级"><span class="cell-v"><span class="grade ${gc}" style="margin-top:0">${gt}</span></span></td></tr>`;
     }).join('');
     tb.querySelectorAll('.ip-link').forEach(el=>el.addEventListener('click',()=>showIPDetail(el.dataset.ip)));
   }catch(e){
