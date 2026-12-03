@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.0.0"
+APP_VERSION="5.0.6"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -281,8 +281,8 @@ package main
 //
 // 转发（v4.4）：
 //   - 纯转发。ReverseProxy 直接写回客户端，不在热路径逐块计数。
-//   - 复制缓冲与传输缓冲 256KB；FlushInterval 动态（白天15ms，晚高峰自适应），兼顾视频实时与开销。
-//   - HTTP/1.1、DNS 校验后固定上游 IP；连接池与 TCP 窗口按媒体场景调大。
+//   - 传输缓冲采用 5.0.1 的 64KB 设置，复制缓冲池复用；固定 50ms Flush。
+//   - HTTP/1.1、DNS 校验后固定上游 IP；TCP 接收/发送缓冲交给 Linux 自动调优。
 //   - 实时网速优先用 iptables cgroup + connmark，只统计本服务流量。
 //
 // 访问控制（判定链，保存后立即生效）：
@@ -1029,14 +1029,9 @@ func dialPinned(ctx context.Context, network, addr string) (net.Conn, error) {
 	}
 	dialer := &net.Dialer{
 		Timeout:   10 * time.Second,
-		KeepAlive: 60 * time.Second,
-		Control: func(network, address string, c syscall.RawConn) error {
-			return c.Control(func(fd uintptr) {
-				// 加大 socket 缓冲，减少高码率视频时的内核排队
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, 1024*1024)
-				_ = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, 1024*1024)
-			})
-		},
+		KeepAlive: 30 * time.Second,
+		// 不手动固定 SO_RCVBUF / SO_SNDBUF：交给 Linux TCP autotuning，
+		// 避免高延迟或高带宽链路被固定窗口限制。
 	}
 	var lastErr error
 	for _, ip := range resolution.ips {
@@ -6750,10 +6745,10 @@ func (s *switchTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	return t.RoundTrip(r)
 }
 
-// bufferPool：固定 128KB 缓冲区复用，降低视频转发时的 GC 压力。
+// bufferPool：复用 64KB 复制缓冲区，控制高并发播放时的单请求内存占用。
 type bufferPool struct{ pool sync.Pool }
 
-const proxyBufSize = 256 * 1024
+const proxyBufSize = 64 * 1024
 
 func (b *bufferPool) Get() []byte {
 	if v := b.pool.Get(); v != nil {
@@ -6779,13 +6774,12 @@ func newTransport() *http.Transport {
 	return &http.Transport{
 		// 反代上游必须走已校验并固定的 IP，不能被 HTTP_PROXY/HTTPS_PROXY 绕过。
 		Proxy: nil, DialContext: dialPinned,
-		// v4.3.0：保留经过实测取向的 HTTP/1.1 媒体转发策略；上游 HTTP/2 在高 RTT/丢包链路下所有流挤在一条 TCP 连接里，
-		// 队头阻塞会让大流量播放反而变慢；媒体转发场景 HTTP/1.1 多连接并行更快。
-		// 32K 读写缓冲保留（降低系统调用次数）。
+		// 媒体大文件转发保持 HTTP/1.1，避免多个流在单条 HTTP/2 TCP 连接上互相影响。
+		// 采用 64KB 读写缓冲，在吞吐与每连接内存占用之间取平衡。
 		ForceAttemptHTTP2: false,
-		ReadBufferSize:  256 << 10,
-		WriteBufferSize: 256 << 10,
-		MaxIdleConns: 2048, MaxIdleConnsPerHost: 256, IdleConnTimeout: 180 * time.Second,
+		ReadBufferSize:  64 << 10,
+		WriteBufferSize: 64 << 10,
+		MaxIdleConns: 512, MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second,
 		TLSHandshakeTimeout: 15 * time.Second, ResponseHeaderTimeout: 180 * time.Second, ExpectContinueTimeout: 1 * time.Second,
 		MaxResponseHeaderBytes: 1 << 20,
 		DisableCompression:     true, TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, ClientSessionCache: tls.NewLRUClientSessionCache(256)},
@@ -6810,46 +6804,10 @@ func rewriteOriginHeaders(out *http.Request, scheme, host string) {
 }
 
 
-// ---------- 动态 FlushInterval（白天固定，晚高峰自适应） ----------
-var (
-	globalProxy   *httputil.ReverseProxy
-	flushMu       sync.Mutex
-)
-
-// 北京时间 19:00-23:00 为晚高峰
-func isEveningPeak() bool {
-	h := nowBeijing().Hour()
-	return h >= 19 && h < 23
-}
-
-// 根据当前网速返回合适的 FlushInterval（仅高峰时自适应）
-func currentFlushInterval() time.Duration {
-	if !isEveningPeak() {
-		return 15 * time.Millisecond
-	}
-	// 高峰期根据实时下行速度（客户端看到的速度）自适应
-	spd := getNetSpeed()
-	bps := spd.TxBps // 本进程发给客户端的速度
-	switch {
-	case bps >= 12*1024*1024: // >=12MB/s
-		return 15 * time.Millisecond
-	case bps >= 8*1024*1024: // 8-12MB/s
-		return 25 * time.Millisecond
-	case bps >= 5*1024*1024: // 5-8MB/s
-		return 35 * time.Millisecond
-	default: // <5MB/s
-		return 50 * time.Millisecond
-	}
-}
-
-func applyFlushInterval() {
-	flushMu.Lock()
-	defer flushMu.Unlock()
-	if globalProxy != nil {
-		globalProxy.FlushInterval = currentFlushInterval()
-	}
-}
-
+// ---------- FlushInterval ----------
+// 0 不对已知长度的大文件强制周期刷新；ReverseProxy 对未知长度流仍按流式语义及时刷新。
+// 避免每 50ms 强制刷新大文件响应，增加小包/写调用开销。
+const proxyFlushInterval = 0
 
 // ---------- 长期运行自动维护（防止越跑越慢） ----------
 const (
@@ -6920,22 +6878,12 @@ func startAutoMaintenance() {
 	}()
 }
 
-func startFlushAdapter() {
-	go func() {
-		ticker := time.NewTicker(20 * time.Second)
-		defer ticker.Stop()
-		for range ticker.C {
-			applyFlushInterval()
-		}
-	}()
-}
-
 // buildProxy 构造反向代理。请求经判定链放行后，由它转发到路径中指定的上游。
 // 支持 http/https、查询参数、WebSocket；会统计上下行流量。
-// FlushInterval=20ms：视频等流式响应定期刷新，避免积压；又不会像 -1 那样每次写入都刷，降低开销。
+// 不对普通大文件响应强制周期刷新；未知长度流由 ReverseProxy 自行及时刷新。
 func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
 	p := &httputil.ReverseProxy{
-		Transport: tr, FlushInterval: currentFlushInterval(), BufferPool: proxyBufPool,
+		Transport: tr, FlushInterval: proxyFlushInterval, BufferPool: proxyBufPool,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			t, ok := pr.In.Context().Value(targetCtxKey{}).(*url.URL)
 			if !ok || t == nil {
@@ -7000,7 +6948,6 @@ func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
 				errPageCtx{Code: "upstream", Label: "上游服务连接失败", Tips: tips, Tech: tech})
 		},
 	}
-	globalProxy = p
 	return p
 }
 
@@ -8346,7 +8293,6 @@ func runServer(port int, adminUser, adminPass, dbFile string) {
 	defer saveStatsOnce()
 
 	proxy := buildProxy(proxyTr)
-	startFlushAdapter()
 	startAutoMaintenance()
 	proxyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/favicon.ico" || r.URL.Path == "/favicon.png" || r.URL.Path == "/favicon.svg" {
@@ -8599,7 +8545,26 @@ func runServer(port int, adminUser, adminPass, dbFile string) {
 	if c := currentCfg(); c.Port > 0 {
 		port = c.Port
 	}
-	srv := &http.Server{Handler: root, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 32 << 10}
+	// 客户端出口连接调优：明确启用 TCP_NODELAY，避免小块响应被 Nagle 延迟；
+	// 将 KeepAlive 探测间隔缩短到 30 秒，帮助更快发现已失效的播放器连接。
+	// 不固定 SO_SNDBUF：保留 Linux TCP autotuning + 系统现有 BBR 配置，
+	// 避免固定发送窗口在高 RTT / 丢包线路上限制吞吐或放大排队。
+	srv := &http.Server{
+		Handler:           root,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    32 << 10,
+		// http.Server 不提供 ReadBufferSize / WriteBufferSize 字段；
+		// 不在这里设置不存在的选项，客户端 TCP 参数通过 ConnContext 配置。
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			if tc, ok := c.(*net.TCPConn); ok {
+				_ = tc.SetNoDelay(true)
+				_ = tc.SetKeepAlive(true)
+				_ = tc.SetKeepAlivePeriod(30 * time.Second)
+			}
+			return ctx
+		},
+	}
 	globalSrv = srv
 	if err := startListen(srv, port); err != nil {
 		log.Fatalf("监听失败: %v", err)
