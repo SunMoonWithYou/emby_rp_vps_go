@@ -321,7 +321,7 @@ import (
 	"html"
 	"io"
 	"log"
-	"math/rand"
+	mathrand "math/rand"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -1759,7 +1759,7 @@ func matchPrefixRouteACL(a *compiledACL, path string) (*url.URL, bool) {
 			continue
 		}
 		// 同一前缀多个目标时随机选一个
-		chosen := rt.targets[rand.Intn(len(rt.targets))]
+		chosen := rt.targets[mathrand.Intn(len(rt.targets))]
 		rest := strings.TrimPrefix(path, rt.prefix)
 		if rest == "" {
 			rest = "/"
