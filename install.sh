@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.1.0"
+APP_VERSION="5.1.1"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -10906,6 +10906,7 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
 <div class="set-tabs" role="tablist">
   <button type="button" class="set-tab on" data-st="acl">访问控制</button>
   <button type="button" class="set-tab" data-st="base">网关与账号</button>
+  <button type="button" class="set-tab" data-st="routes">专用反代</button>
   <button type="button" class="set-tab" data-st="rule">规则测试</button>
   <button type="button" class="set-tab" data-st="ops">备份迁移</button>
 </div>
@@ -10931,15 +10932,7 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
       </div>
       <div class="hint" style="margin-top:8px">留空即使用默认值 30 / 60 / 64。播放高清视频建议并发不低于 32；填 0 或负数会被忽略</div>
     </div>
-    <div style="border-top:1px dashed var(--bd);margin:16px 0 12px"></div>
-    <div class="fi"><label class="fl">专用反代（两段路径）</label><div class="hint" style="margin-bottom:8px">路径分两段：<b>/你自定义/随机串</b>。第一段自己填，第二段点生成时自动随机。访问 /自定义/随机串/后面的路径 就转到对应地址，不用参数。例：自定义填 emby，生成后是 /emby/a7k2m9xq，打开 /emby/a7k2m9xq/Items 会转到目标的 /Items</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
-        <input id="prKey" class="inp" placeholder="自定义段，如 emby" style="flex:1;min-width:120px">
-        <input id="prAddr" class="inp" placeholder="目标地址，如 https://movie.example.com" style="flex:2;min-width:200px">
-        <button type="button" class="btn g s" id="prAdd">生成两段</button>
-      </div>
-      <textarea id="prefixRoutes" class="tarea" placeholder="/emby/a7k2m9xq=https://movie.example.com&#10;/jf/k3p8n2wd=http://10.0.0.5:8096"></textarea>
-    </div>
+
     <div class="fi"><label class="fl">上游域名白名单（可反代到的目标）</label><div class="hint" style="margin-bottom:8px">每行一条，http(s):// 前缀可省略。支持：域名（如 example.com，自动匹配根域名）、通配（*.cdn.example.com）、完整域名+路径（如 example.com/emby，仅放行该路径前缀）、IP:端口+路径（如 1.2.3.4:8096/emby，端口参与匹配）。限制路径里能反代到哪些上游主机，与上面的访问域名无关</div><textarea id="whitelist" class="tarea" placeholder="example.com&#10;*.cdn.example.com&#10;example.com/emby&#10;1.2.3.4:8096/emby"></textarea></div>
     <div class="fi"><label class="fl">IP 黑名单</label><div class="hint" style="margin-bottom:8px">每行一个 IP，支持 CIDR</div><textarea id="banList" class="tarea" placeholder="1.1.1.1"></textarea></div>
     <div class="fi"><label class="fl">后台访问来源</label><div class="hint" style="margin-bottom:8px">留空表示不限制；填写后只有这些 IP/CIDR 能打开管理后台（不影响代理转发）。保存时会校验本机 IP 是否在列表内，避免把自己锁在门外。</div><textarea id="adminAllow" class="tarea" style="min-height:70px" placeholder="192.168.1.0/24&#10;203.0.113.8"></textarea></div>
@@ -10947,6 +10940,30 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
   </div>
 </div>
 
+
+<div class="set-pane" id="pane-routes" style="display:none">
+  <div class="card" style="margin-bottom:0;">
+    <div class="ch"><div><h2 class="ct">专用反代</h2><div class="cd">添加后立即保存生效</div></div></div>
+    <div class="fi">
+      <label class="fl">添加新路由</label>
+      <div class="hint" style="margin-bottom:10px">路径分两段：<b>/第一段/第二段</b>。第一段默认 emby，第二段留空则随机生成。客户端访问对应路径即转发。</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+        <input id="prKey" class="inp" placeholder="第一段（默认 emby）" value="emby" style="flex:1;min-width:120px">
+        <input id="prRand" class="inp" placeholder="第二段（留空随机）" style="flex:1;min-width:120px">
+        <input id="prAddr" class="inp" placeholder="目标地址，如 https://movie.example.com" style="flex:2;min-width:200px">
+        <button type="button" class="btn b s" id="prAdd">添加</button>
+      </div>
+      <div id="prMsg" style="font-size:13px;min-height:20px;margin-bottom:6px"></div>
+    </div>
+    <div class="fi">
+      <label class="fl">已配置的路由</label>
+      <div id="prList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px"></div>
+      <textarea id="prefixRoutes" class="tarea" style="display:none"></textarea>
+      <div class="hint" id="prEmpty" style="color:var(--t3);font-size:13px">暂无路由</div>
+      <div id="prPager" style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:12.5px;color:var(--t3)"></div>
+    </div>
+  </div>
+</div>
 <div class="set-pane" id="pane-base" style="display:none">
   <div class="g2">
     <div class="card" style="margin-bottom:0;">
@@ -11231,22 +11248,121 @@ async function loadConfig(){
     const ah=document.getElementById('allowedHosts');if(ah)ah.value=(c.allowed_hosts||[]).join('\n');
     const ch=document.getElementById('curHostHint');if(ch){const h=c.current_host||'';ch.textContent=h?('当前访问域名（请确认它已填在上方白名单）：'+h):'当前访问域名：未知';}
     const pr=document.getElementById('prefixRoutes');if(pr)pr.value=(c.prefix_routes||[]).join('\n');
-    function prAppend(){
+    const PR_PAGE_SIZE = 5;
+    let prPage = 1;
+    function prShowMsg(text, ok){
+      const el = document.getElementById('prMsg');
+      if(!el) return;
+      el.textContent = text;
+      el.style.color = ok ? 'var(--ok)' : 'var(--d)';
+      clearTimeout(prShowMsg._t);
+      prShowMsg._t = setTimeout(()=>{ el.textContent=''; }, 3500);
+    }
+    async function prAutoSave(){
+      try{
+        const r = await fetch('/admin/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
+        if(!r.ok) throw new Error(await r.text()||'保存失败');
+        return true;
+      }catch(e){
+        prShowMsg('保存失败：'+(e.message||''), false);
+        return false;
+      }
+    }
+    function prRenderList(){
+      const ta=document.getElementById('prefixRoutes');
+      const box=document.getElementById('prList');
+      const empty=document.getElementById('prEmpty');
+      const pager=document.getElementById('prPager');
+      if(!ta||!box)return;
+      const lines=(ta.value||'').split('\n').map(s=>s.trim()).filter(Boolean);
+      box.innerHTML='';
+      if(!lines.length){
+        if(empty) empty.style.display='';
+        if(pager) pager.innerHTML='';
+        return;
+      }
+      if(empty) empty.style.display='none';
+      const pages = Math.max(1, Math.ceil(lines.length / PR_PAGE_SIZE));
+      if(prPage > pages) prPage = pages;
+      const start = (prPage-1)*PR_PAGE_SIZE;
+      const pageLines = lines.slice(start, start+PR_PAGE_SIZE);
+      pageLines.forEach((line, i)=>{
+        const idx = start + i;
+        const eq=line.indexOf('=');
+        const path=eq>0?line.slice(0,eq):line;
+        const target=eq>0?line.slice(eq+1):'';
+        const div=document.createElement('div');
+        div.style.cssText='display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--bd);border-radius:10px;background:var(--panel);flex-wrap:wrap';
+        div.innerHTML=`<code style="color:var(--pd);font-size:13px;word-break:break-all;flex:1;min-width:120px">${path}</code>
+          <span style="color:var(--t3)">→</span>
+          <input class="inp" value="${target.replace(/"/g,'"')}" data-idx="${idx}" data-field="target" style="flex:1.5;min-width:160px;font-size:13px;padding:6px 8px">
+          <button type="button" class="btn g s" data-act="edit" data-idx="${idx}">保存</button>
+          <button type="button" class="btn d s" data-act="del" data-idx="${idx}">删除</button>`;
+        box.appendChild(div);
+      });
+      // events
+      box.querySelectorAll('[data-act="del"]').forEach(btn=>{
+        btn.addEventListener('click', async ()=>{
+          const idx = +btn.dataset.idx;
+          if(!confirm('确定删除这条路由？')) return;
+          const arr = lines.filter((_,i)=>i!==idx);
+          ta.value = arr.join('\n');
+          prRenderList();
+          const ok = await prAutoSave();
+          prShowMsg(ok?'已删除':'删除失败', ok);
+        });
+      });
+      box.querySelectorAll('[data-act="edit"]').forEach(btn=>{
+        btn.addEventListener('click', async ()=>{
+          const idx = +btn.dataset.idx;
+          const inp = box.querySelector(`input[data-idx="${idx}"][data-field="target"]`);
+          if(!inp) return;
+          const newTarget = inp.value.trim();
+          if(!newTarget){ prShowMsg('目标地址不能为空', false); return; }
+          const eq = lines[idx].indexOf('=');
+          const path = eq>0 ? lines[idx].slice(0,eq) : lines[idx];
+          lines[idx] = path + '=' + newTarget;
+          ta.value = lines.join('\n');
+          const ok = await prAutoSave();
+          prShowMsg(ok?'已修改并保存':'修改失败', ok);
+        });
+      });
+      // pager
+      if(pager){
+        if(pages<=1){ pager.innerHTML=''; return; }
+        pager.innerHTML = `<button class="btn g s" id="prPrev" ${prPage<=1?'disabled style="opacity:.5"':''}>上一页</button>
+          <span>第 ${prPage} / ${pages} 页 · 共 ${lines.length} 条</span>
+          <button class="btn g s" id="prNext" ${prPage>=pages?'disabled style="opacity:.5"':''}>下一页</button>`;
+        document.getElementById('prPrev')?.addEventListener('click',()=>{ if(prPage>1){ prPage--; prRenderList(); } });
+        document.getElementById('prNext')?.addEventListener('click',()=>{ if(prPage<pages){ prPage++; prRenderList(); } });
+      }
+    }
+    async function prAppend(){
       const addr=(document.getElementById('prAddr')?.value||'').trim();
-      if(!addr){alert('请填写目标地址');return}
-      const custom=(document.getElementById('prKey')?.value||'').trim().replace(/^\/+|\/+$/g,'');
-      if(!custom){alert('请填写自定义段');return}
-      if(!/^[A-Za-z0-9_-]+$/.test(custom)){alert('自定义段只能用字母、数字、下划线、中划线');return}
-      const chars='abcdefghijkmnpqrstuvwxyz23456789';
-      const rand=Array.from({length:8},()=>chars[Math.floor(Math.random()*chars.length)]).join('');
+      if(!addr){ prShowMsg('请填写目标地址', false); return; }
+      let custom=(document.getElementById('prKey')?.value||'').trim().replace(/^\/+|\/+$/g,'');
+      if(!custom) custom='emby';
+      if(!/^[A-Za-z0-9_-]+$/.test(custom)){ prShowMsg('第一段只能用字母、数字、下划线、中划线', false); return; }
+      let rand=(document.getElementById('prRand')?.value||'').trim().replace(/^\/+|\/+$/g,'');
+      if(!rand){
+        const chars='abcdefghijkmnpqrstuvwxyz23456789';
+        rand=Array.from({length:8},()=>chars[Math.floor(Math.random()*chars.length)]).join('');
+      }else if(!/^[A-Za-z0-9_-]+$/.test(rand)){
+        prShowMsg('第二段只能用字母、数字、下划线、中划线', false); return;
+      }
       const line='/'+custom+'/'+rand+'='+addr;
       const ta=document.getElementById('prefixRoutes');
       if(!ta)return;
       ta.value=(ta.value.trim()?ta.value.trim()+'\n':'')+line;
       const aEl=document.getElementById('prAddr'); if(aEl) aEl.value='';
-      alert('已生成：/'+custom+'/'+rand+'\\n访问 /'+custom+'/'+rand+'/后面的路径 即可');
+      const rEl=document.getElementById('prRand'); if(rEl) rEl.value='';
+      prPage = 1;
+      prRenderList();
+      const ok = await prAutoSave();
+      prShowMsg(ok ? ('已添加 /'+custom+'/'+rand) : '添加失败', ok);
     }
     document.getElementById('prAdd')?.addEventListener('click',()=>prAppend());
+    setTimeout(()=>{ if(typeof prRenderList==='function') prRenderList(); }, 50);
     document.getElementById('whitelist').value=(c.whitelist||[]).join('\n');document.getElementById('banList').value=(c.ban_list||[]).join('\n');
     document.getElementById('allowedUAs').value=(c.allowed_uas||[]).join('\n');
     const bua=document.getElementById('blockedUAs');if(bua)bua.value=(c.blocked_uas||[]).join('\n');
