@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.1.1"
+APP_VERSION="5.1.2"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -321,6 +321,7 @@ import (
 	"html"
 	"io"
 	"log"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -1206,10 +1207,21 @@ func rebuildACL(c *Config) {
 			a.whitelist = append(a.whitelist, e)
 		}
 	}
+	// 按前缀分组，同一前缀的多个目标放在一起，匹配时随机选
+	grouped := map[string]*prefixRoute{}
+	var order []string
 	for _, line := range c.PrefixRoutes {
 		if rt, ok := parsePrefixRoute(line); ok {
-			a.prefixRoutes = append(a.prefixRoutes, rt)
+			if existing, ok := grouped[rt.prefix]; ok {
+				existing.targets = append(existing.targets, rt.targets...)
+			} else {
+				grouped[rt.prefix] = &prefixRoute{prefix: rt.prefix, targets: rt.targets}
+				order = append(order, rt.prefix)
+			}
 		}
+	}
+	for _, pfx := range order {
+		a.prefixRoutes = append(a.prefixRoutes, *grouped[pfx])
 	}
 	sort.Slice(a.prefixRoutes, func(i, j int) bool {
 		return len(a.prefixRoutes[i].prefix) > len(a.prefixRoutes[j].prefix)
@@ -1656,8 +1668,8 @@ func whitelistMatchPath(list []string, targetHost, targetPath string) bool {
 // 写法：/emby=https://host 、/emby https://host 、/emby -> https://host。
 // 前缀按路径段匹配（/emby 不匹配 /emby2），最长前缀优先。
 type prefixRoute struct {
-	prefix string
-	target *url.URL
+	prefix  string
+	targets []*url.URL // 同一前缀可对应多个上游，匹配时随机选一个
 }
 
 // parsePrefixRoute 解析一行前缀路由。目标可省略协议，按端口推断 http/https。
@@ -1703,7 +1715,7 @@ func parsePrefixRoute(line string) (prefixRoute, bool) {
 	if u.Path == "" {
 		u.Path = "/"
 	}
-	return prefixRoute{prefix: prefix, target: u}, true
+	return prefixRoute{prefix: prefix, targets: []*url.URL{u}}, true
 }
 
 // upstreamAddr 返回实际上游域名（不含端口），用于统计与实时流。
@@ -1743,14 +1755,19 @@ func matchPrefixRouteACL(a *compiledACL, path string) (*url.URL, bool) {
 		if path != rt.prefix && !strings.HasPrefix(path, rt.prefix+"/") {
 			continue
 		}
+		if len(rt.targets) == 0 {
+			continue
+		}
+		// 同一前缀多个目标时随机选一个
+		chosen := rt.targets[rand.Intn(len(rt.targets))]
 		rest := strings.TrimPrefix(path, rt.prefix)
 		if rest == "" {
 			rest = "/"
 		}
-		u := *rt.target
-		base := strings.TrimSuffix(rt.target.Path, "/")
+		u := *chosen
+		base := strings.TrimSuffix(chosen.Path, "/")
 		if rest == "/" {
-			u.Path = rt.target.Path
+			u.Path = chosen.Path
 			if u.Path == "" {
 				u.Path = "/"
 			}
