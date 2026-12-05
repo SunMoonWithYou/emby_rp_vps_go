@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.4.1"
+APP_VERSION="5.6.3"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -275,7 +275,7 @@ write_go_source() {
   cat > "$dir/main.go" <<'GO_SOURCE'
 package main
 
-// emby-proxy v5.4.1
+// emby-proxy v5.6.3
 //
 // 路径反代：把 /https://upstream/... 形式的请求转发到上游 Emby/Jellyfin。
 //
@@ -1088,6 +1088,9 @@ type Config struct {
 	ChinaOnly  bool     `json:"china_only"`
 	Whitelist    []string `json:"whitelist"`
 	PrefixRoutes []string `json:"prefix_routes"` // 前缀路由：/xxx=目标，命中后 /xxx/** 转到该目标
+	// 域名直反代：访问指定域名时整站转发到目标地址，无需路径前缀。
+	// 格式: ["emby2.example.com=https://target.example.com"]，域名支持 *.example.com 通配子域。
+	VhostRoutes []string `json:"vhost_routes"`
 	BanList    []string `json:"ban_list"`
 	AllowedUAs []string `json:"allowed_uas"`
 	BlockedUAs []string `json:"blocked_uas"` // UA 黑名单：命中任一关键字即拒绝（优先于白名单）
@@ -1185,6 +1188,8 @@ type compiledACL struct {
 	uaBlockKeywords []string         // 原始黑名单关键字（展示用）
 	whitelist       []whitelistEntry // 预编译的上游白名单，避免每请求重复解析规则字符串
 	prefixRoutes    []prefixRoute    // 前缀路由，按前缀长度降序（最长优先）
+	vhostExact      map[string]*url.URL // 域名直反代：精确域名 → 目标
+	vhostWild       map[string]*url.URL // 域名直反代：*.example.com 通配（key 为去 * 的根域）→ 目标
 	hostExact       map[string]struct{} // 访问域名守卫：精确匹配（已规范化）
 	hostWild        []string            // 访问域名守卫：通配后缀（不含 *.）
 }
@@ -1298,6 +1303,20 @@ func rebuildACL(c *Config) {
 		}
 	}
 	a.directHosts = effectiveDirectList(c)
+	// 域名直反代预编译
+	a.vhostExact = map[string]*url.URL{}
+	a.vhostWild = map[string]*url.URL{}
+	for _, vr := range c.VhostRoutes {
+		dom, u, ok := parseVhostRoute(vr)
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(dom, "*.") {
+			a.vhostWild[strings.TrimPrefix(dom, "*.")] = u
+		} else {
+			a.vhostExact[dom] = u
+		}
+	}
 	// 按前缀分组，同一前缀的多个目标放在一起，匹配时随机选
 	grouped := map[string]*prefixRoute{}
 	var order []string
@@ -1809,8 +1828,91 @@ func parsePrefixRoute(line string) (prefixRoute, bool) {
 	return prefixRoute{prefix: prefix, targets: []*url.URL{u}}, true
 }
 
-// upstreamAddr 返回实际上游域名（不含端口），用于统计与实时流。
-// 同一域名的 :80 / :443 / 无端口记在一起。
+// parseVhostRoute 解析一行域名直反代配置：域名=目标地址。
+// 域名支持 *.example.com 通配子域（只匹配子域，不含根域本身）；目标可省略协议按端口推断。
+func parseVhostRoute(line string) (string, *url.URL, bool) {
+	line = strings.TrimSpace(line)
+	if i := strings.IndexAny(line, "#;"); i >= 0 {
+		line = strings.TrimSpace(line[:i])
+	}
+	if line == "" {
+		return "", nil, false
+	}
+	var dom, raw string
+	for _, sep := range []string{"->", "=>", "="} {
+		if i := strings.Index(line, sep); i >= 0 {
+			dom = strings.TrimSpace(line[:i])
+			raw = strings.TrimSpace(line[i+len(sep):])
+			break
+		}
+	}
+	if raw == "" {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			dom, raw = fields[0], fields[1]
+		}
+	}
+	if dom == "" || raw == "" {
+		return "", nil, false
+	}
+	dom = strings.ToLower(strings.Trim(dom, "."))
+	// 域名合法性：字母数字点横线（含通配前缀），不含路径/协议/端口
+	if strings.HasPrefix(dom, "http://") || strings.HasPrefix(dom, "https://") || strings.Contains(dom, "/") || strings.Contains(dom, ":") {
+		return "", nil, false
+	}
+	core := strings.TrimPrefix(dom, "*.")
+	if core == "" || !strings.Contains(core, ".") || strings.ContainsAny(core, " *_") {
+		return "", nil, false
+	}
+	if !strings.Contains(raw, "://") {
+		raw = schemeForAuthority(raw) + "://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", nil, false
+	}
+	u.Path = "" // 整站转发：目标不携带路径，入站路径原样保留
+	return dom, u, true
+}
+
+// matchVhostACL 匹配访问 Host 是否命中域名直反代；命中返回目标地址。
+// 大小写不敏感、忽略端口；先精确后通配。
+func matchVhostACL(a *compiledACL, host string) *url.URL {
+	if a == nil || (len(a.vhostExact) == 0 && len(a.vhostWild) == 0) {
+		return nil
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && strings.LastIndex(host, "]") < i {
+		host = host[:i] // 去端口（IPv6 用 ] 保护）
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" {
+		return nil
+	}
+	if u, ok := a.vhostExact[host]; ok {
+		return u
+	}
+	for suf, u := range a.vhostWild {
+		if strings.HasSuffix(host, "."+suf) {
+			return u
+		}
+	}
+	return nil
+}
+
+// isGatewayPathProxyPath 判断请求路径是否为网关路径反代格式（/https://host/...）。
+// 域名直反代的响应收口后，推流地址会变成「该域名 + /https://上游/路径」的路径形式；
+// 这类请求必须回落到路径反代处理（而非整站转发回目标），推流才能真正走网关。
+func isGatewayPathProxyPath(p string) bool {
+	rest := strings.TrimLeft(p, "/")
+	if rest == "" {
+		return false
+	}
+	lower := strings.ToLower(rest)
+	return strings.HasPrefix(lower, "https:") || strings.HasPrefix(lower, "http:")
+}
+
+// upstreamAddr 返回实际上游域名（不含端口），用于统计与实时流。// 同一域名的 :80 / :443 / 无端口记在一起。
 func upstreamAddr(u *url.URL) string {
 	if u == nil {
 		return ""
@@ -2008,6 +2110,10 @@ func accessHostAllowed(c *Config, r *http.Request) (bool, string) {
 	}
 	h := requestAccessHost(r)
 	acl := currentACL()
+	// 域名直反代：配置的访问域名视为已授权访问域名，守卫自动放行
+	if matchVhostACL(acl, h) != nil {
+		return true, ""
+	}
 	if len(acl.hostExact) > 0 || len(acl.hostWild) > 0 {
 		if acl.hostAllowed(h) {
 			return true, ""
@@ -7577,7 +7683,7 @@ func pwaManifestJSON() []byte {
 	m := map[string]any{
 		"name":             "Emby Proxy 管理后台",
 		"short_name":       "Emby Proxy",
-		"description":      "Emby 路径反代 v5.4.1 管理控制台",
+		"description":      "Emby 路径反代 v5.6.3 管理控制台",
 		"start_url":        "/admin/splash",
 		"scope":            "/admin/",
 		"display":          "standalone",
@@ -7776,7 +7882,7 @@ func diskUsage(path string) (diskSpace, error) {
 	}, nil
 }
 
-const appVersionStr = "5.4.1"
+const appVersionStr = "5.6.3"
 
 func activeSessionCount() int {
 	now := time.Now()
@@ -8969,12 +9075,20 @@ func runServer(port int, adminUser, adminPass, dbFile string) {
 			return
 		}
 
-		// 前缀路由优先：/xxx/** → 管理员配置的固定目标，不再走路径解析与上游白名单。
+		// 域名直反代优先：访问域名命中配置 → 整站转发到指定目标，无需路径前缀。
+		// 优先于前缀路由与路径解析；入站路径/查询原样透传给目标。
+		// 例外：路径本身是网关路径反代格式（/https://host/...）时回落到路径解析——
+		// 域名直反代收口后的推流地址就是这种形式，必须走路径反代才能到达真正的推流上游。
 		var target *url.URL
 		var err error
-		if u, ok := matchPrefixRouteACL(acl, r.URL.Path); ok {
+		if vh := matchVhostACL(acl, requestAccessHost(r)); vh != nil && !isGatewayPathProxyPath(r.URL.Path) {
+			t := *vh
+			t.Path = r.URL.Path
+			t.RawPath = r.URL.RawPath
+			target = &t
+		} else if u, ok := matchPrefixRouteACL(acl, r.URL.Path); ok {
+			// 出站查询串由 Rewrite 直接继承入站请求，target 无需再带 RawQuery
 			target = u
-			target.RawQuery = r.URL.RawQuery
 		} else {
 			// 判定链 ⑤ 上游域名白名单（需先解析出反代目标，故放在最后）
 			target, err = parseTarget(r)
@@ -9788,6 +9902,8 @@ func registerExtraRoutes(mux *http.ServeMux) {
 		}
 		tmpName := tmp.Name()
 		defer func() { _ = os.Remove(tmpName) }()
+		// 先把落盘层待写缓冲全部刷进 DB，否则最近一批拦截/分流/审计记录不在快照里
+		flushAllDiskLogs()
 		if err := db.View(func(tx *bolt.Tx) error {
 			_, e := tx.WriteTo(tmp)
 			return e
@@ -11306,6 +11422,23 @@ html[data-theme="dark"] th{background:transparent}
 .row-more.open{display:block}
 .more-inner{padding:10px 14px;background:rgba(120,120,128,.08);border-radius:12px;margin-top:8px;font-size:12.5px;color:var(--t2);line-height:1.65}
 html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
+
+/* 筛选工具栏：桌面横排；手机改双列 grid，减少竖向占用 */
+.toolbar{display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px;align-items:center}
+.toolbar>input[type=search]{max-width:280px}
+td[data-label="时间"] .cell-v{white-space:nowrap}
+@media(hover:none){
+  .card:hover{transform:none;box-shadow:0 1px 3px rgba(15,23,42,.04),0 4px 12px -2px rgba(15,23,42,.05)}
+  .stc:hover{transform:none}
+}
+@media(max-width:600px){
+  .filter{white-space:nowrap}
+  .toolbar{display:grid!important;grid-template-columns:1fr 1fr;gap:8px;align-items:center}
+  .toolbar>.sp{display:none}
+  .toolbar>.inp,.toolbar>select{max-width:none!important;width:100%}
+  .toolbar>.btn{width:100%;justify-content:center}
+  .toolbar>.tb-full{grid-column:1/-1}
+}
 </style>
 </head>
 <body>
@@ -11347,8 +11480,8 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
   <div class="flt" id="ovRangeBar">
     <button class="filter on" data-r="today">今天</button>
     <button class="filter" data-r="yesterday">昨天</button>
-    <button class="filter" data-r="7d">近 7 天</button>
-    <button class="filter" data-r="30d">近 30 天</button>
+    <button class="filter" data-r="7d">近7天</button>
+    <button class="filter" data-r="30d">近30天</button>
     <button class="filter" data-r="all">全部</button>
     <button class="filter" data-r="custom">自定义</button>
   </div>
@@ -11395,8 +11528,8 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
   <div class="flt" id="tfRangeBar">
     <button class="filter on" data-r="today">今天</button>
     <button class="filter" data-r="yesterday">昨天</button>
-    <button class="filter" data-r="7d">近 7 天</button>
-    <button class="filter" data-r="30d">近 30 天</button>
+    <button class="filter" data-r="7d">近7天</button>
+    <button class="filter" data-r="30d">近30天</button>
     <button class="filter" data-r="all">全部</button>
     <button class="filter" data-r="custom">自定义</button>
   </div>
@@ -11471,8 +11604,8 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
 <section id="blocks" class="pg">
 <div class="card">
 <div class="ch"><div><h2 class="ct">拦截记录</h2><div class="cd">因黑名单、地区、上游/访问域名白名单或 UA 策略被拒绝的请求 · 服务端分页 · 每 5 秒自动刷新</div></div></div>
-<div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px;align-items:center">
-  <input id="blkQ" class="inp m" type="search" placeholder="搜索 IP / 域名 / 路径 / UA" style="max-width:220px">
+<div class="toolbar">
+  <input id="blkQ" class="inp m tb-full" type="search" placeholder="搜索 IP / 域名 / 路径 / UA">
   <select id="blkReason" class="inp m" style="width:auto;max-width:190px">
     <option value="">全部原因</option>
     <option value="cn">地区限制</option>
@@ -11491,9 +11624,9 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
   <input id="blkIP" class="inp m" type="text" placeholder="精确 IP" style="max-width:150px">
   <button type="button" class="btn b s" id="blkFilterBtn">筛选</button>
   <button type="button" class="btn g s" id="blkResetBtn">重置</button>
-  <span id="blkCount" style="font-size:12.5px;color:var(--t3)"></span>
-  <span style="flex:1"></span>
-  <button type="button" class="btn g s" id="blkExport">导出 CSV</button>
+  <span id="blkCount" class="tb-full" style="font-size:12.5px;color:var(--t3)"></span>
+  <span class="sp" style="flex:1"></span>
+  <button type="button" class="btn g s tb-full" id="blkExport">导出 CSV</button>
 </div>
 <div id="blkReasonStats" style="display:flex;flex-wrap:wrap;gap:8px;margin:-4px 0 14px"></div>
 <div class="table-wrap"><table><thead><tr><th>时间</th><th>IP</th><th>访问域名</th><th>拦截原因</th><th>访问路径</th><th>User-Agent</th><th>消耗流量</th><th>操作</th></tr></thead><tbody id="blockTable"></tbody></table></div>
@@ -11513,7 +11646,7 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
     <div><div class="cd" style="font-size:13px;color:var(--t2)">登录、改密、保存配置、拉黑 IP、上报与清空等后台动作留痕 · 保留最近 1000 条</div></div>
     <button type="button" class="btn g s" id="auditRefresh">刷新</button>
   </div>
-  <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px;align-items:center">
+  <div class="toolbar">
     <select id="auditAction" class="inp m" style="width:auto;max-width:180px">
       <option value="">全部动作</option>
       <option value="login">登录</option>
@@ -11532,7 +11665,7 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
       <option value="config_import">导入配置</option>
       <option value="blocks_export">导出拦截记录</option>
     </select>
-    <span id="auditCount" style="font-size:12.5px;color:var(--t3)"></span>
+    <span id="auditCount" class="tb-full" style="font-size:12.5px;color:var(--t3)"></span>
   </div>
   <div class="table-wrap">
     <table><thead><tr><th>时间</th><th>动作</th><th>详情</th><th>来源 IP</th></tr></thead><tbody id="auditBody"></tbody></table>
@@ -11650,8 +11783,8 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
     <div><h2 class="ct">上传记录</h2><div class="cd">每一次 HTTP 投递的结果（自动 / 手动 / 补传）· 保留最近 30 天 · 点击行查看详情</div></div>
     <button type="button" class="btn g s" id="rpRefresh">刷新</button>
   </div>
-  <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:14px;align-items:center">
-    <input id="rpQ" class="inp m" type="search" placeholder="搜索批次 / 地址 / 错误" style="max-width:240px">
+  <div class="toolbar">
+    <input id="rpQ" class="inp m tb-full" type="search" placeholder="搜索批次 / 地址 / 错误">
     <select id="rpResult" class="inp m" style="width:auto;max-width:150px">
       <option value="">全部结果</option>
       <option value="ok">成功</option>
@@ -11802,6 +11935,25 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
       <div id="prPager" style="display:flex;justify-content:space-between;align-items:center;margin-top:10px;font-size:12.5px;color:var(--t3)"></div>
     </div>
   </div>
+  <div class="card" style="margin-top:14px;">
+    <div class="ch"><div><h2 class="ct">域名直反代</h2><div class="cd">把域名解析到本服务器，访问该域名时整站转发到目标地址，无需路径</div></div></div>
+    <div class="fi">
+      <label class="fl">添加域名反代</label>
+      <div class="hint" style="margin-bottom:10px">访问控制、流量统计与收口改写对域名反代同样生效；支持 <b>*.example.com</b> 通配子域（只匹配子域，不含根域）。</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">
+        <input id="vhDomain" class="inp" placeholder="访问域名，如 emby2.example.com" style="flex:1;min-width:160px">
+        <input id="vhAddr" class="inp" placeholder="目标地址，如 https://target.example.com" style="flex:2;min-width:200px">
+        <button type="button" class="btn b s" id="vhAdd">添加</button>
+      </div>
+      <div id="vhMsg" style="font-size:13px;min-height:20px;margin-bottom:6px"></div>
+    </div>
+    <div class="fi">
+      <label class="fl">已配置的域名反代</label>
+      <div id="vhList" style="display:flex;flex-direction:column;gap:8px;margin-bottom:8px"></div>
+      <textarea id="vhostRoutes" class="tarea" style="display:none"></textarea>
+      <div class="hint" id="vhEmpty" style="color:var(--t3);font-size:13px">暂无域名反代</div>
+    </div>
+  </div>
 </div>
 <div class="set-pane" id="pane-base" style="display:none">
   <div class="g2">
@@ -11858,7 +12010,7 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
     <div class="card bk-card">
       <div class="bk-ic bk-ic-a"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg></div>
       <div class="bk-t">数据库快照</div>
-      <div class="bk-d">在线导出 bolt 库，包含配置、统计数据与账号信息，可直接用于完整恢复或整机搬迁。</div>
+      <div class="bk-d">在线导出 bolt 库，包含配置、统计数据、账号密码与全部日志记录。整机迁移：新机跑安装脚本 → 停服务 → 用快照覆盖 /etc/emby-proxy/emby.db → 起服务（详见 README）。</div>
       <button class="btn g bk-btn" id="btnBackup"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="bk-dl"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>下载 .db</button>
     </div>
     <div class="card bk-card">
@@ -12022,19 +12174,27 @@ function switchTab(id){
 }
 const RW_PAGE_SIZE=20;
 let rwPage=1;
+let rwFilter=''; // 明细表筛选：''=全部，rewritten/escaped/direct=对应状态（点击统计 pill 切换）
 async function loadRouteWatch(){
   try{
-    const r=await fetch('/admin/api/routewatch',{cache:'no-store'});
+    // 筛选状态下拉全量（保留上限 2000），避免只筛最近 500 条导致统计与明细对不上
+    const r=await fetch('/admin/api/routewatch'+(rwFilter?'?limit=2000':''),{cache:'no-store'});
     if(!r.ok)return;
     const d=await r.json();
     const rw=parseInt(d.rewritten||0,10), es=parseInt(d.escaped||0,10), dl=parseInt(d.direct||0,10);
     const stats=document.getElementById('rwStats');
     if(stats){
-      const pill=(bg,fg,bd,label,val)=>'<span style="display:inline-flex;align-items:center;gap:7px;padding:5px 14px;border-radius:999px;font-size:13px;font-weight:500;background:'+bg+';color:'+fg+';border:1px solid '+bd+'">'+label+' <b style="font-size:15px;font-weight:700">'+val+'</b></span>';
-      stats.innerHTML=pill('rgba(52,199,89,.13)','#1d9a4c','rgba(52,199,89,.35)','已收口',rw)
-        +pill(es>0?'rgba(255,59,48,.12)':'rgba(142,142,147,.15)',es>0?'#d70015':'#636366',es>0?'rgba(255,59,48,.35)':'rgba(142,142,147,.35)','未收口',es)
-        +(dl>0?pill('rgba(0,122,255,.12)','#0062cc','rgba(0,122,255,.35)','直连豁免',dl):'')
+      // pill：f 非空则可点击筛选；active=true 时高亮当前筛选
+      const pill=(bg,fg,bd,label,val,f)=>'<span'+(f?' data-f="'+f+'" title="点击只看'+label+'" style="cursor:pointer;user-select:none;':' style="')+'display:inline-flex;align-items:center;gap:7px;padding:5px 14px;border-radius:999px;font-size:13px;font-weight:500;background:'+bg+';color:'+fg+';border:1px solid '+bd+(f&&rwFilter===f?';outline:2px solid '+fg+';outline-offset:1px;box-shadow:0 0 8px '+fg+'33':'')+'">'+label+' <b style="font-size:15px;font-weight:700">'+val+'</b></span>';
+      stats.innerHTML=pill('rgba(52,199,89,.13)','#1d9a4c','rgba(52,199,89,.35)','已收口',rw,'rewritten')
+        +pill(es>0?'rgba(255,59,48,.12)':'rgba(142,142,147,.15)',es>0?'#d70015':'#636366',es>0?'rgba(255,59,48,.35)':'rgba(142,142,147,.35)','未收口',es,'escaped')
+        +(dl>0?pill('rgba(0,122,255,.12)','#0062cc','rgba(0,122,255,.35)','直连豁免',dl,'direct'):'')
         +pill('rgba(0,122,255,.12)','#0062cc','rgba(0,122,255,.35)','重写开关',d.on?'已开启':'已关闭');
+      stats.querySelectorAll('[data-f]').forEach(el=>el.addEventListener('click',()=>{
+        rwFilter=(rwFilter===el.dataset.f)?'':el.dataset.f;
+        rwPage=1;
+        loadRouteWatch();
+      }));
     }
     const meta=document.getElementById('rwMeta');
     if(meta)meta.textContent='硬盘已保存 '+(d.records||0)+' 条 · 保留上限 '+(d.keep||0)+' 条（可在「网关设置 → 访问控制」修改）';
@@ -12049,7 +12209,7 @@ async function loadRouteWatch(){
         vd.innerHTML='<div style="font-size:20px;font-weight:800;color:#ef4444">⚠ 检测到 '+es+' 处分流未收口</div><div style="color:var(--t3);margin-top:8px;font-size:13px">下面标红的主机可能直连了源站，检查白名单或重写开关</div>';
         if(card)card.style.borderColor='#ef4444';
       }else if(rw>0){
-        vd.innerHTML='<div style="font-size:20px;font-weight:800;color:#10b981">✓ 已检测到 '+rw+' 处分流，全部收口走网关</div><div style="color:var(--t3);margin-top:8px;font-size:13px">后端分流的地址都已改写成走反代路径</div>';
+        vd.innerHTML='<div style="font-size:20px;font-weight:800;color:#10b981">✓ 已检测到 '+rw+' 处分流，全部收口走网关'+(dl>0?'，'+dl+' 处豁免直连':'')+'</div><div style="color:var(--t3);margin-top:8px;font-size:13px">'+(dl>0?'收口的地址已改写走反代路径；豁免的资料站由客户端直连，不耗服务器流量':'后端分流的地址都已改写成走反代路径')+'；点击上方统计可快速筛选明细</div>';
         if(card)card.style.borderColor='#10b981';
       }else{
         vd.innerHTML='<div style="font-size:17px;font-weight:600;color:var(--t2)">暂无分流记录</div><div style="color:var(--t3);margin-top:8px;font-size:13px">播放一个视频后再刷新，这里会显示检测结果</div>';
@@ -12061,10 +12221,11 @@ async function loadRouteWatch(){
     if(tb){
       tb.innerHTML='';
       let evs=d.events||[];
+      if(rwFilter) evs=evs.filter(e=>e.kind===rwFilter);
       if(!evs.length){
         const tr=document.createElement('tr'); const td=document.createElement('td');
         td.colSpan=6; td.style.cssText='text-align:center;color:var(--t3);padding:22px';
-        td.textContent='暂无记录，播放视频后自动采集'; tr.appendChild(td); tb.appendChild(tr);
+        td.textContent=rwFilter?'当前筛选下暂无记录，点击上方统计取消筛选':'暂无记录，播放视频后自动采集'; tr.appendChild(td); tb.appendChild(tr);
         const pg0=document.getElementById('rwPager'); if(pg0)pg0.innerHTML='';
       }else{
         const totalEvs=evs.length, pages=Math.max(1,Math.ceil(totalEvs/RW_PAGE_SIZE));
@@ -12226,6 +12387,7 @@ async function loadConfig(){
     const ah=document.getElementById('allowedHosts');if(ah)ah.value=(c.allowed_hosts||[]).join('\n');
     const ch=document.getElementById('curHostHint');if(ch){const h=c.current_host||'';ch.textContent=h?('当前访问域名（请确认它已填在上方白名单）：'+h):'当前访问域名：未知';}
     const pr=document.getElementById('prefixRoutes');if(pr)pr.value=(c.prefix_routes||[]).join('\n');
+    const vhTa=document.getElementById('vhostRoutes');if(vhTa)vhTa.value=(c.vhost_routes||[]).join('\n');
     const PR_PAGE_SIZE = 5;
     let prPage = 1;
     function prShowMsg(text, ok){
@@ -12341,6 +12503,91 @@ async function loadConfig(){
     }
     document.getElementById('prAdd')?.addEventListener('click',()=>prAppend());
     setTimeout(()=>{ if(typeof prRenderList==='function') prRenderList(); }, 50);
+    // ===== 域名直反代 =====
+    function vhShowMsg(text, ok){
+      const el = document.getElementById('vhMsg');
+      if(!el) return;
+      el.textContent = text;
+      el.style.color = ok ? 'var(--ok)' : 'var(--d)';
+      clearTimeout(vhShowMsg._t);
+      vhShowMsg._t = setTimeout(()=>{ el.textContent=''; }, 3500);
+    }
+    async function vhAutoSave(){
+      try{
+        const r = await fetch('/admin/api/save',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(collect())});
+        if(!r.ok) throw new Error(await r.text()||'保存失败');
+        return true;
+      }catch(e){
+        vhShowMsg('保存失败：'+(e.message||''), false);
+        return false;
+      }
+    }
+    function vhRenderList(){
+      const ta=document.getElementById('vhostRoutes');
+      const box=document.getElementById('vhList');
+      const empty=document.getElementById('vhEmpty');
+      if(!ta||!box)return;
+      const lines=(ta.value||'').split('\n').map(s=>s.trim()).filter(Boolean);
+      box.innerHTML='';
+      if(!lines.length){ if(empty) empty.style.display=''; return; }
+      if(empty) empty.style.display='none';
+      lines.forEach((line, i)=>{
+        const eq=line.indexOf('=');
+        const dom=eq>0?line.slice(0,eq):line;
+        const target=eq>0?line.slice(eq+1):'';
+        const div=document.createElement('div');
+        div.style.cssText='display:flex;align-items:center;gap:8px;padding:10px 12px;border:1px solid var(--bd);border-radius:10px;background:var(--panel);flex-wrap:wrap';
+        div.innerHTML=`<input class="inp" value="${esc(dom)}" data-idx="${i}" data-field="domain" style="flex:1;min-width:140px;font-size:13px;padding:6px 8px">
+          <span style="color:var(--t3)">→</span>
+          <input class="inp" value="${esc(target)}" data-idx="${i}" data-field="target" style="flex:1.5;min-width:160px;font-size:13px;padding:6px 8px">
+          <button type="button" class="btn g s" data-act="edit" data-idx="${i}">保存</button>
+          <button type="button" class="btn d s" data-act="del" data-idx="${i}">删除</button>`;
+        box.appendChild(div);
+      });
+      box.querySelectorAll('[data-act="del"]').forEach(btn=>{
+        btn.addEventListener('click', async ()=>{
+          const i=+btn.dataset.idx;
+          if(!confirm('确定删除这条域名反代？')) return;
+          ta.value=lines.filter((_,x)=>x!==i).join('\n');
+          vhRenderList();
+          const ok=await vhAutoSave();
+          vhShowMsg(ok?'已删除':'删除失败', ok);
+        });
+      });
+      box.querySelectorAll('[data-act="edit"]').forEach(btn=>{
+        btn.addEventListener('click', async ()=>{
+          const i=+btn.dataset.idx;
+          const dInp=box.querySelector(`input[data-idx="${i}"][data-field="domain"]`);
+          const tInp=box.querySelector(`input[data-idx="${i}"][data-field="target"]`);
+          if(!dInp||!tInp) return;
+          const dom=dInp.value.trim().toLowerCase();
+          const newTarget=tInp.value.trim();
+          if(!dom){ vhShowMsg('域名不能为空', false); return; }
+          if(!newTarget){ vhShowMsg('目标地址不能为空', false); return; }
+          lines[i]=dom+'='+newTarget;
+          ta.value=lines.join('\n');
+          const ok=await vhAutoSave();
+          vhShowMsg(ok?'已修改并保存':'修改失败', ok);
+        });
+      });
+    }
+    async function vhAppend(){
+      const dom=(document.getElementById('vhDomain')?.value||'').trim().toLowerCase();
+      const addr=(document.getElementById('vhAddr')?.value||'').trim();
+      if(!dom){ vhShowMsg('请填写访问域名', false); return; }
+      if(!addr){ vhShowMsg('请填写目标地址', false); return; }
+      if(!/^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/.test(dom)){ vhShowMsg('域名格式不正确（如 emby2.example.com 或 *.example.com）', false); return; }
+      const ta=document.getElementById('vhostRoutes');
+      if(!ta)return;
+      ta.value=(ta.value.trim()?ta.value.trim()+'\n':'')+dom+'='+addr;
+      const dEl=document.getElementById('vhDomain'); if(dEl) dEl.value='';
+      const aEl=document.getElementById('vhAddr'); if(aEl) aEl.value='';
+      vhRenderList();
+      const ok=await vhAutoSave();
+      vhShowMsg(ok?('已添加 '+dom):'添加失败', ok);
+    }
+    document.getElementById('vhAdd')?.addEventListener('click',()=>vhAppend());
+    setTimeout(()=>{ if(typeof vhRenderList==='function') vhRenderList(); }, 50);
     document.getElementById('whitelist').value=(c.whitelist||[]).join('\n');document.getElementById('banList').value=(c.ban_list||[]).join('\n');
     if(document.getElementById('directList'))document.getElementById('directList').value=(c.direct_list||[]).join('\n');
     document.getElementById('allowedUAs').value=(c.allowed_uas||[]).join('\n');
@@ -13181,6 +13428,7 @@ function collect(){
     max_conn_per_ip:(parseInt(document.getElementById('maxConnPerIP')?.value||'',10)||0),
     allowed_hosts:lines('allowedHosts'),
     prefix_routes:lines('prefixRoutes'),
+    vhost_routes:lines('vhostRoutes'),
     whitelist:lines('whitelist'),
     direct_list:lines('directList'),
     ban_list:lines('banList'),
@@ -13913,7 +14161,7 @@ loadConfig();
 document.getElementById('rwRefresh')?.addEventListener('click',loadRouteWatch);
 document.getElementById('rwClear')?.addEventListener('click',async()=>{
   if(!confirm('确定清空所有分流记录？此操作不可撤销。'))return;
-  rwPage=1;try{const r=await fetch('/admin/api/routewatch/clear');if(r.ok){loadRouteWatch()}}catch(e){}
+  rwPage=1;rwFilter='';try{const r=await fetch('/admin/api/routewatch/clear');if(r.ok){loadRouteWatch()}}catch(e){}
 });
 let ovTimer=setInterval(()=>{if(!document.hidden && document.getElementById('overview')?.classList.contains('on'))loadOverview()},20000);
 window.addEventListener('beforeunload',()=>clearInterval(ovTimer));
