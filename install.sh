@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.1.2"
+APP_VERSION="5.2.0"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -295,7 +295,7 @@ package main
 //
 // 早筛层（独立开关，默认关，在判定链之前）：
 //   - 蜜罐路径：断连并自动拉黑
-//   - 扫描器 UA：工具特征断连并拉黑；curl/python-requests 只断连；空 UA 断连不拉黑
+//   - 扫描器 UA：工具特征断连并拉黑；curl/python-requests 只断连；空 UA 放行不拦截
 //   - 单 IP 全局限速：令牌桶 + 并发上限，超限断连不拉黑
 //
 // 统计与后台：
@@ -313,6 +313,7 @@ import (
 	"crypto/subtle"
 	"crypto/tls"
 	_ "embed"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -360,6 +361,14 @@ var chartJS []byte
 type targetCtxKey struct{}
 // context 键：存放已校验的上游 DNS 结果，供 dialPinned 使用。
 type targetResolutionCtxKey struct{}
+// context 键：存放用户实际访问网关的 scheme://host（含端口），供绝对 URL 重写收口到网关。
+// 修复说明：出站请求(pr.Out)的 Host 会被改成上游 t.Host，resp.Request.Host 因此是上游地址；
+// 重写绝对 URL 必须用网关域名，故在 Rewrite 阶段把网关地址放进 context 透传过来。
+type gatewayOriginCtxKey struct{}
+
+// 分流记录需要"谁触发的"，但 ModifyResponse 拿到的 resp.Request 已是出站请求；
+// 在 Rewrite 阶段把客户端 IP 放进 context 透传过去。
+type clientIPCtxKey struct{}
 
 // 一次上游解析结果：规范化主机名与可用 IP 列表。
 type targetResolution struct {
@@ -838,7 +847,18 @@ func parseTarget(r *http.Request) (*url.URL, error) {
 	if scheme == "" {
 		scheme = schemeForAuthority(authority)
 	}
-	u := &url.URL{Scheme: scheme, Host: authority, Path: pathPart, RawQuery: r.URL.RawQuery}
+	// 修复双重编码：raw 来自 r.URL.EscapedPath()，pathPart 仍是百分号编码形式
+	// （如 %E5%8A%A8、%20）。url.URL.Path 期望的是「已解码」路径，直接把编码串
+	// 塞进 Path 会导致出站时 % 被再次编码成 %25，破坏 CDN 签名路径校验而返回 403。
+	// 这里先解码放入 Path，并用 RawPath 保留原始编码，让出站请求原样发出。
+	decodedPath, decErr := url.PathUnescape(pathPart)
+	if decErr != nil {
+		decodedPath = pathPart
+	}
+	u := &url.URL{Scheme: scheme, Host: authority, Path: decodedPath, RawQuery: r.URL.RawQuery}
+	if enc := (&url.URL{Path: decodedPath}).EscapedPath(); enc != pathPart {
+		u.RawPath = pathPart
+	}
 	if u.Host == "" {
 		return nil, fmt.Errorf("目标地址无效：%s", authority)
 	}
@@ -1075,6 +1095,8 @@ type Config struct {
 	// 与上面的 Whitelist（路径里允许反代到的上游域名）是两个不同维度，互不影响。
 	HostGuardOn  bool     `json:"host_guard_on"` // 总开关，默认 false 以兼容旧配置
 	AllowedHosts []string `json:"allowed_hosts"` // 允许访问的域名；留空则只禁 IP/localhost 直连
+	RewriteURLOn bool     `json:"rewrite_url_on"` // 绝对 URL 重写开关，默认关
+	RouteKeep    int      `json:"route_keep"`     // 分流记录保留条数，0=默认2000；落盘保存，重启不丢
 	ReportURL    string   `json:"report_url"`
 	ReportToken  string   `json:"report_token"`
 	ReportOn     bool     `json:"report_on"`
@@ -1082,7 +1104,7 @@ type Config struct {
 	AdminAllow   []string `json:"admin_allow"`
 	// 反爬加固：三项独立开关的早筛层，位于判定链之前，默认全关以兼容旧配置。
 	HoneypotOn   bool `json:"honeypot_on"`     // 蜜罐路径：命中即断连并自动拉黑
-	ScanGuardOn  bool `json:"scan_guard_on"`   // 扫描器 UA / 空 UA：命中即断连并自动拉黑
+	ScanGuardOn  bool `json:"scan_guard_on"`   // 扫描器 UA：命中即断连并自动拉黑（空 UA 放行）
 	RateLimitOn  bool `json:"rate_limit_on"`   // 单 IP 全局限速（令牌桶 + 并发上限）
 	RatePerSec   int  `json:"rate_per_sec"`    // 每秒请求数上限，默认 120（多人共用更宽松）
 	RateBurst    int  `json:"rate_burst"`      // 突发上限，默认 240
@@ -2131,6 +2153,350 @@ type statEvent struct {
 
 var statChan = make(chan statEvent, 50000)
 
+// ===== 统一落盘记录层 =====
+// 所有"日志/记录"类数据（分流收口、拦截记录、操作记录、测速结果、上报记录）
+// 统一走这里，保证：
+//   1) 内存里只有一个有界的待写缓冲（128 条），不会随记录总量增长；
+//   2) 缓冲满或每 2 秒，用一个 BoltDB 事务批量刷盘，避免每条一次事务；
+//   3) 刷盘时按"保留条数上限 + 保留天数"自动过期最旧记录，防止无限增长；
+//   4) 读取统一从盘倒序加载，内存不缓存全量列表，省内存且重启不丢。
+type diskLog struct {
+	bucket  string
+	keepFn  func() int // 保留条数上限；<=0 时用 2000 兜底
+	ttlDays int        // 保留天数，<=0 表示不按天过期
+	timeKey string     // JSON 时间字段名（RFC3339），用于按天过期；空则跳过
+
+	mu      sync.Mutex
+	pending [][]byte
+}
+
+const diskLogFlushSize = 128
+
+var diskLogFlushEvery = 2 * time.Second
+
+var (
+	diskLogsMu sync.Mutex
+	diskLogs   []*diskLog
+)
+
+func newDiskLog(bucket string, keepFn func() int, ttlDays int, timeKey string) *diskLog {
+	d := &diskLog{bucket: bucket, keepFn: keepFn, ttlDays: ttlDays, timeKey: timeKey}
+	diskLogsMu.Lock()
+	diskLogs = append(diskLogs, d)
+	diskLogsMu.Unlock()
+	return d
+}
+
+// Append 把一条已编码的 JSON 记录放进待写缓冲；缓冲满立即刷盘。
+func (d *diskLog) Append(raw []byte) {
+	d.mu.Lock()
+	d.pending = append(d.pending, raw)
+	full := len(d.pending) >= diskLogFlushSize
+	d.mu.Unlock()
+	if full {
+		d.Flush()
+	}
+}
+
+// AppendValue 把任意结构编码成 JSON 后放进待写缓冲。
+func (d *diskLog) AppendValue(v any) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	d.Append(raw)
+}
+
+// Flush 用一个事务把待写缓冲批量落盘，并在同事务内做过期清理。
+func (d *diskLog) Flush() {
+	d.mu.Lock()
+	if len(d.pending) == 0 {
+		d.mu.Unlock()
+		return
+	}
+	batch := d.pending
+	d.pending = nil
+	d.mu.Unlock()
+	if db == nil {
+		return
+	}
+	err := db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte(d.bucket))
+		if err != nil {
+			return err
+		}
+		for _, raw := range batch {
+			seq, err := b.NextSequence()
+			if err != nil {
+				return err
+			}
+			key := make([]byte, 8)
+			binary.BigEndian.PutUint64(key, seq)
+			if err := b.Put(key, raw); err != nil {
+				return err
+			}
+		}
+		d.prune(b)
+		return nil
+	})
+	if err != nil {
+		log.Printf("[disklog] 桶 %s 批量刷盘失败: %v", d.bucket, err)
+		d.mu.Lock()
+		d.pending = append(batch, d.pending...)
+		d.mu.Unlock()
+	}
+}
+
+// prune 在已持有写事务的前提下按"条数上限 + 天数"清理最旧记录。
+func (d *diskLog) prune(b *bolt.Bucket) {
+	keep := 2000
+	if d.keepFn != nil {
+		if n := d.keepFn(); n > 0 {
+			keep = n
+		}
+	}
+	cutoff := ""
+	if d.ttlDays > 0 && d.timeKey != "" {
+		cutoff = nowBeijing().AddDate(0, 0, -d.ttlDays).Format(time.RFC3339)
+	}
+	count := 0
+	c := b.Cursor()
+	for k, _ := c.First(); k != nil; k, _ = c.Next() {
+		count++
+	}
+	over := count - keep
+	if over < 0 {
+		over = 0
+	}
+	if over == 0 && cutoff == "" {
+		return
+	}
+	// 先收集要删除的 key，再单独删除：BoltDB 游标在 Delete 后调用 Next 会漏掉元素，
+	// 同事务内边遍历边删会少删，导致条数超限。收集后统一删可保证精确。
+	var doomed [][]byte
+	deleted := 0
+	c = b.Cursor()
+	for k, v := c.First(); k != nil; k, v = c.Next() {
+		drop := deleted < over
+		if !drop && cutoff == "" {
+			break // 无 TTL 时删够条数即可，无需遍历剩余
+		}
+		if !drop && cutoff != "" {
+			var m map[string]any
+			if json.Unmarshal(v, &m) == nil {
+				if t, _ := m[d.timeKey].(string); strings.TrimSpace(t) != "" && t < cutoff {
+					drop = true
+				}
+			}
+		}
+		if drop {
+			doomed = append(doomed, append([]byte(nil), k...))
+			deleted++
+		}
+	}
+	for _, k := range doomed {
+		if err := b.Delete(k); err != nil {
+			return
+		}
+	}
+}
+
+// Read 从盘倒序读取最新 limit 条（最新在前），用 decode 处理每条 JSON。
+func (d *diskLog) Read(limit int, decode func([]byte)) {
+	d.Flush()
+	if db == nil || decode == nil {
+		return
+	}
+	_ = db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(d.bucket))
+		if b == nil {
+			return nil
+		}
+		c := b.Cursor()
+		n := 0
+		for k, v := c.Last(); k != nil && (limit <= 0 || n < limit); k, v = c.Prev() {
+			decode(v)
+			n++
+		}
+		return nil
+	})
+}
+
+// Count 返回当前已落盘的记录条数。
+func (d *diskLog) Count() int {
+	d.Flush()
+	n := 0
+	if db == nil {
+		return 0
+	}
+	_ = db.View(func(tx *bolt.Tx) error {
+		if b := tx.Bucket([]byte(d.bucket)); b != nil {
+			n = b.Stats().KeyN
+		}
+		return nil
+	})
+	return n
+}
+
+// Clear 清空该日志的全部记录（含未刷盘的缓冲）。
+func (d *diskLog) Clear() {
+	d.mu.Lock()
+	d.pending = nil
+	d.mu.Unlock()
+	if db == nil {
+		return
+	}
+	_ = db.Update(func(tx *bolt.Tx) error {
+		if tx.Bucket([]byte(d.bucket)) != nil {
+			return tx.DeleteBucket([]byte(d.bucket))
+		}
+		return nil
+	})
+}
+
+// startDiskLogFlusher 启动统一刷盘定时器，把各日志的待写缓冲定时刷盘。
+func startDiskLogFlusher() {
+	go func() {
+		t := time.NewTicker(diskLogFlushEvery)
+		defer t.Stop()
+		for range t.C {
+			flushAllDiskLogs()
+		}
+	}()
+}
+
+// flushAllDiskLogs 把所有日志的待写缓冲一次性刷盘（退出前也会调用）。
+func flushAllDiskLogs() {
+	diskLogsMu.Lock()
+	list := append([]*diskLog(nil), diskLogs...)
+	diskLogsMu.Unlock()
+	for _, d := range list {
+		d.Flush()
+	}
+}
+
+// migrateLegacyListBucket 把旧版"单 key 存整包 JSON 数组"的桶拆成逐条记录迁移到 diskLog。
+func migrateLegacyListBucket(oldBucket string, d *diskLog) {
+	if db == nil {
+		return
+	}
+	var raws []json.RawMessage
+	_ = db.View(func(tx *bolt.Tx) error {
+		b := tx.Bucket([]byte(oldBucket))
+		if b == nil {
+			return nil
+		}
+		if raw := b.Get([]byte("data")); raw != nil {
+			_ = json.Unmarshal(raw, &raws)
+		}
+		return nil
+	})
+	if len(raws) == 0 {
+		return
+	}
+	for _, raw := range raws {
+		d.Append(raw)
+	}
+	d.Flush()
+	_ = db.Update(func(tx *bolt.Tx) error {
+		if tx.Bucket([]byte(oldBucket)) != nil {
+			return tx.DeleteBucket([]byte(oldBucket))
+		}
+		return nil
+	})
+	log.Printf("[disklog] %s 的 %d 条旧数据已迁移到 %s", oldBucket, len(raws), d.bucket)
+}
+
+// 各日志类型统一注册到一个落盘实例。新桶名带 _log 后缀，避免和旧整包桶冲突。
+var (
+	routeWatchLog = newDiskLog("route_watch", func() int {
+		keep := maxRouteWatchEvents
+		if c := currentCfg(); c != nil && c.RouteKeep > 0 {
+			keep = c.RouteKeep
+		}
+		if keep > 20000 {
+			keep = 20000
+		}
+		return keep
+	}, 0, "")
+	blockLog  = newDiskLog("blocks_log", func() int { return maxBlockEvents }, 7, "time")
+	auditLog  = newDiskLog("audit_log", func() int { return maxAuditEvents }, 7, "time")
+	speedLog  = newDiskLog("speed_log", func() int { return maxSpeedResults }, 0, "time")
+	reportLog = newDiskLog("report_log", func() int { return maxReportRecords }, reportRecordKeepDays, "time")
+)
+
+// ===== 分流收口自检 =====
+// 网关在转发时记录每一次"发现并改写"或"发现但未能改写"的分流地址，
+// 后台据此给出醒目的"是否全部收口"结论，无需客户端抓包或跑脚本。
+type routeWatchEvent struct {
+	Time    string `json:"time"`             // 北京时间
+	Kind    string `json:"kind"`             // rewritten=已收口, escaped=未收口(漏走), passthrough=非绝对地址
+	Source  string `json:"source"`           // body / location
+	Host    string `json:"host"`             // 分流目标主机
+	Path    string `json:"path"`             // 路径（截断）
+	IP      string `json:"ip,omitempty"`     // 触发这次请求的客户端 IP
+	Country string `json:"country,omitempty"` // 客户端 IP 所属国家/地区两位码
+}
+
+// 分流事件全部落盘到 BoltDB 的 route_watch 桶，内存不缓存列表（省内存、重启不丢）。
+// key 为 8 字节大端自增序号，保证按时间顺序；读取时倒序取最新。
+const (
+	routeWatchBucket     = "route_watch"
+	maxRouteWatchEvents  = 2000 // 最多保留的记录条数，超出自动删最旧的
+)
+
+// recordRouteWatch 把一次分流事件交给统一落盘层（内存仅有界缓冲，批量刷盘 + 自动过期）。
+// ip 为触发请求的客户端 IP，用于在后台展示"IP 来源"；countryOf 有缓存，开销可忽略。
+func recordRouteWatch(kind, source, host, path, ip string) {
+	if host == "" || db == nil {
+		return
+	}
+	cc := ""
+	if ip != "" {
+		if v := countryOf(ip); v != "" && v != "??" {
+			cc = v
+		}
+	}
+	ev := routeWatchEvent{
+		Time:    beijingRFC3339(time.Now()),
+		Kind:    kind,
+		Source:  source,
+		Host:    truncStr(host, 160),
+		Path:    truncStr(path, 1024),
+		IP:      truncStr(ip, 64),
+		Country: cc,
+	}
+	routeWatchLog.AppendValue(ev)
+}
+
+// loadRouteWatch 从硬盘读取分流记录：返回最近的 limit 条（最新在前）、
+// 已收口/未收口计数，以及总数。读取前先把待写缓冲刷盘，保证数据新鲜。
+func readRouteWatchFromDisk(limit int) (events []routeWatchEvent, rewritten, escaped, total int64) {
+	events = []routeWatchEvent{}
+	if db == nil {
+		return
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	routeWatchLog.Read(0, func(v []byte) {
+		var ev routeWatchEvent
+		if json.Unmarshal(v, &ev) != nil {
+			return
+		}
+		total++
+		if ev.Kind == "rewritten" {
+			rewritten++
+		} else if ev.Kind == "escaped" {
+			escaped++
+		}
+		if len(events) < limit {
+			events = append(events, ev)
+		}
+	})
+	return
+}
+
 var concurrent atomic.Int64
 var liveClients atomic.Int32
 
@@ -2861,48 +3227,27 @@ type speedResult struct {
 	UpMbps   float64 `json:"up_mbps"`
 }
 
-var (
-	speedResults   []speedResult
-	speedResultsMu sync.Mutex
-)
-
 const maxSpeedResults = 100
 
-// 读取/获取 loadSpeedResults 对应的数据。
-func loadSpeedResults() {
-	speedResults = nil
-	_ = db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("speed_results"))
-		if b == nil {
-			return nil
-		}
-		var list []speedResult
-		if raw := b.Get([]byte("data")); raw != nil {
-			if err := json.Unmarshal(raw, &list); err == nil {
-				speedResults = list
-			}
-		}
-		return nil
-	})
+// loadSpeedResults 保留为启动钩子：测速明细已改为统一落盘，不再常驻内存。
+// 旧版 speed_results 整包数据在 runServer 启动时已迁移到新桶。
+func loadSpeedResults() {}
+
+// appendSpeedResult 把一次测速结果交给统一落盘层（批量刷盘 + 自动过期）。
+func appendSpeedResult(r speedResult) {
+	speedLog.AppendValue(r)
 }
 
-func appendSpeedResult(r speedResult) {
-	speedResultsMu.Lock()
-	speedResults = append(speedResults, r)
-	if len(speedResults) > maxSpeedResults {
-		speedResults = speedResults[len(speedResults)-maxSpeedResults:]
-	}
-	snap := make([]speedResult, len(speedResults))
-	copy(snap, speedResults)
-	speedResultsMu.Unlock()
-	_ = db.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists([]byte("speed_results"))
-		if err != nil {
-			return err
+// readSpeedResultsFromDisk 从硬盘倒序读取测速结果（最新在前）。
+func readSpeedResultsFromDisk() []speedResult {
+	out := make([]speedResult, 0)
+	speedLog.Read(maxSpeedResults, func(raw []byte) {
+		var r speedResult
+		if json.Unmarshal(raw, &r) == nil {
+			out = append(out, r)
 		}
-		raw, _ := json.Marshal(snap)
-		return b.Put([]byte("data"), raw)
 	})
+	return out
 }
 
 // 上报用的统计快照。
@@ -3719,59 +4064,22 @@ const (
 	maxReportPayloadLen  = 512 << 10
 )
 
-var (
-	reportRecords   []reportRecord
-	reportRecordsMu sync.Mutex
-)
-
-// 读取/获取 loadReportRecords 对应的数据。
+// 上报记录明细已改为统一落盘：内存不缓存列表，读取时从盘倒序加载。
+// 旧版 report_records 整包数据在 runServer 启动时已迁移到新桶。
 func loadReportRecords() {
-	reportRecordsMu.Lock()
-	defer reportRecordsMu.Unlock()
-	reportRecords = nil
-	_ = db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte(reportRecordBucket))
-		if b == nil {
-			return nil
-		}
-		if raw := b.Get([]byte("data")); raw != nil {
-			_ = json.Unmarshal(raw, &reportRecords)
-		}
-		return nil
-	})
-	if pruneReportRecordsLocked() {
-		persistReportRecordsLocked()
-	}
-	gcReportPayloadsLocked()
+	gcReportPayloads()
 }
 
-// pruneReportRecordsLocked：调用方需已持有对应锁。
-func pruneReportRecordsLocked() bool {
-	cutoff := nowBeijing().AddDate(0, 0, -reportRecordKeepDays).Format(time.RFC3339)
-	out := reportRecords[:0]
-	var dead []string
-	for _, r := range reportRecords {
-		if r.Time >= cutoff {
+// readReportRecordsFromDisk 从硬盘倒序读取上报记录（最新在前）。
+func readReportRecordsFromDisk() []reportRecord {
+	out := make([]reportRecord, 0)
+	reportLog.Read(maxReportRecords, func(raw []byte) {
+		var r reportRecord
+		if json.Unmarshal(raw, &r) == nil {
 			out = append(out, r)
-		} else if r.ID != "" {
-			dead = append(dead, r.ID)
 		}
-	}
-	if len(out) > maxReportRecords {
-		cut := len(out) - maxReportRecords
-		for _, r := range out[:cut] {
-			if r.ID != "" {
-				dead = append(dead, r.ID)
-			}
-		}
-		out = out[cut:]
-	}
-	reportRecords = out
-	if len(dead) > 0 {
-		deleteReportPayloads(dead)
-		return true
-	}
-	return false
+	})
+	return out
 }
 
 // 写入/保存 saveReportPayload 对应的数据。
@@ -3830,14 +4138,19 @@ func clearReportPayloads() {
 	})
 }
 
-// gcReportPayloadsLocked：调用方需已持有对应锁。
-func gcReportPayloadsLocked() {
-	keep := make(map[string]struct{}, len(reportRecords))
-	for _, r := range reportRecords {
-		if r.ID != "" {
+// gcReportPayloads 清理已无对应记录的孤儿 payload。
+// 记录明细在盘上，这里从盘读取现存 ID 再比对 payload 桶。
+func gcReportPayloads() {
+	if db == nil {
+		return
+	}
+	keep := make(map[string]struct{})
+	reportLog.Read(0, func(raw []byte) {
+		var r reportRecord
+		if json.Unmarshal(raw, &r) == nil && r.ID != "" {
 			keep[r.ID] = struct{}{}
 		}
-	}
+	})
 	var orphan []string
 	_ = db.View(func(tx *bolt.Tx) error {
 		b := tx.Bucket([]byte(reportPayloadBucket))
@@ -3854,20 +4167,6 @@ func gcReportPayloadsLocked() {
 	deleteReportPayloads(orphan)
 }
 
-// persistReportRecordsLocked：调用方需已持有对应锁。
-func persistReportRecordsLocked() {
-	snap := make([]reportRecord, len(reportRecords))
-	copy(snap, reportRecords)
-	raw, _ := json.Marshal(snap)
-	_ = db.Update(func(tx *bolt.Tx) error {
-		b, err := tx.CreateBucketIfNotExists([]byte(reportRecordBucket))
-		if err != nil {
-			return err
-		}
-		return b.Put([]byte("data"), raw)
-	})
-}
-
 func appendReportRecord(rec reportRecord, payload []byte) {
 	if rec.Time == "" {
 		rec.Time = beijingRFC3339(nowBeijing())
@@ -3882,26 +4181,20 @@ func appendReportRecord(rec reportRecord, payload []byte) {
 		payload = payload[:maxReportPayloadLen]
 	}
 	rec.PayloadSaved = len(payload) > 0
-	reportRecordsMu.Lock()
-	defer reportRecordsMu.Unlock()
+	// payload 本来就是逐条按 ID 存盘，保持原样；记录明细交给统一落盘层。
 	if rec.PayloadSaved {
 		saveReportPayload(rec.ID, payload)
 	}
-	reportRecords = append(reportRecords, rec)
-	pruneReportRecordsLocked()
-	persistReportRecordsLocked()
+	reportLog.AppendValue(rec)
 }
 
-// 启动 ReportRecordCleaner 相关后台任务或监听。
+// 启动 ReportRecordCleaner 相关后台任务：定时清理孤儿 payload。
+// 记录本身的条数/天数过期由统一落盘层在刷盘时自动完成。
 func startReportRecordCleaner() {
 	go func() {
 		for {
 			time.Sleep(time.Hour)
-			reportRecordsMu.Lock()
-			if pruneReportRecordsLocked() {
-				persistReportRecordsLocked()
-			}
-			reportRecordsMu.Unlock()
+			gcReportPayloads()
 		}
 	}()
 }
@@ -4608,37 +4901,8 @@ func pruneStatsLocked() {
 		pruneTopN(day.UARaw, uaRawCap)
 		pruneTopN(day.UAClass, 50)
 	}
-	if len(stats.Audit) > maxAuditEvents {
-		stats.Audit = stats.Audit[len(stats.Audit)-maxAuditEvents:]
-	}
-	// 按时间清理：拦截/审计只保留最近 7 天，避免长期堆积
-	cutoffT := time.Now().AddDate(0, 0, -7).Format(time.RFC3339)
-	if len(stats.Blocks) > 0 {
-		i := 0
-		for _, b := range stats.Blocks {
-			if b.Time >= cutoffT {
-				stats.Blocks[i] = b
-				i++
-			}
-		}
-		stats.Blocks = stats.Blocks[:i]
-	}
-	if len(stats.Blocks) > maxBlockEvents {
-		stats.Blocks = stats.Blocks[len(stats.Blocks)-maxBlockEvents:]
-	}
-	if len(stats.Audit) > 0 {
-		i := 0
-		for _, a := range stats.Audit {
-			if a.Time >= cutoffT {
-				stats.Audit[i] = a
-				i++
-			}
-		}
-		stats.Audit = stats.Audit[:i]
-	}
-	if len(stats.Audit) > maxAuditEvents {
-		stats.Audit = stats.Audit[len(stats.Audit)-maxAuditEvents:]
-	}
+	// 拦截记录 / 操作记录的条数与天数过期由统一落盘层在刷盘时自动完成，
+	// 内存中不再保留这些明细，无需在此裁剪。
 }
 
 // 启动 StatsWorker 相关后台任务或监听。
@@ -4851,26 +5115,8 @@ func loadStats() {
 				return fmt.Errorf("读取每日统计失败: %w", err)
 			}
 		}
-		if b := tx.Bucket([]byte("stats_blocks")); b != nil {
-			if data := b.Get([]byte("data")); data != nil {
-				var bl []BlockEvent
-				if err := json.Unmarshal(data, &bl); err == nil {
-					stats.Blocks = bl
-				} else {
-					log.Printf("[stats] 拦截记录损坏，已跳过: %v", err)
-				}
-			}
-		}
-		if b := tx.Bucket([]byte("stats_audit")); b != nil {
-			if data := b.Get([]byte("data")); data != nil {
-				var au []AuditEvent
-				if err := json.Unmarshal(data, &au); err == nil {
-					stats.Audit = au
-				} else {
-					log.Printf("[stats] 操作记录损坏，已跳过: %v", err)
-				}
-			}
-		}
+		// 拦截记录 / 操作记录明细已改为统一落盘，不再读入内存。
+		// 旧版 stats_blocks / stats_audit 整包桶的数据在 runServer 启动时一次性迁移到新桶。
 		if len(stats.Daily) == 0 && stats.TotalRequests == 0 {
 			if b := tx.Bucket([]byte("stats")); b != nil {
 				if data := b.Get([]byte("data")); data != nil {
@@ -5743,11 +5989,13 @@ var softScannerUA = []string{
 }
 
 // scannerMatch 一次小写后同时判断是否扫描器、是否应自动拉黑。
-// hard=工具特征（断连+拉黑），soft=脚本工具（只断连），空 UA 只断连不拉黑。
+// hard=工具特征（断连+拉黑），soft=脚本工具（只断连）。
+// 空 UA 直接放行：部分播放器（mpv / 部分电视盒子 App）不发 User-Agent，
+// 不能因为"没有 UA"就当成扫描器断连。
 func scannerMatch(ua string) (hit, autoBan bool) {
 	ua = strings.ToLower(strings.TrimSpace(ua))
 	if ua == "" {
-		return true, false
+		return false, false
 	}
 	for _, m := range hardScannerUA {
 		if strings.Contains(ua, m) {
@@ -5947,15 +6195,14 @@ func estimateBlockedBytes(r *http.Request) (req, resp int64) {
 	return
 }
 
-// recordBlocked 记录一次拦截事件到内存统计，并计入对应原因计数。
+// recordBlocked 记录一次拦截事件：计数仍在内存（聚合数字很小），
+// 明细统一交给落盘层（内存仅有界缓冲，批量刷盘 + 自动过期），重启不丢失。
 // 本机/本地 IP 不记录；Path/UA/Host 会被截断以控制体积。
-// 数据随 stats 定时落盘，重启不丢失。
 func recordBlocked(ip, country, path, reason, ua, host string, reqBytes, respBytes int64) {
 	if isSelfOrLocalIP(ip, country) {
 		return
 	}
 	statsMu.Lock()
-	defer statsMu.Unlock()
 	day := dayOf(beijingDate(time.Now()))
 	switch reason {
 	case "cn":
@@ -5972,6 +6219,7 @@ func recordBlocked(ip, country, path, reason, ua, host string, reqBytes, respByt
 		stats.BlockedWhitelist++
 		day.BlockedWL++
 	}
+	statsMu.Unlock()
 	reasonText := blockReasonText(reason)
 	if country == "" {
 		country = "??"
@@ -5982,10 +6230,7 @@ func recordBlocked(ip, country, path, reason, ua, host string, reqBytes, respByt
 		Reason: reason, ReasonText: reasonText, UA: truncStr(ua, 160),
 		ReqBytes: reqBytes, RespBytes: respBytes,
 	}
-	stats.Blocks = append(stats.Blocks, ev)
-	if len(stats.Blocks) > maxBlockEvents {
-		stats.Blocks = stats.Blocks[len(stats.Blocks)-maxBlockEvents:]
-	}
+	blockLog.AppendValue(ev)
 }
 
 func blockReasonText(reason string) string {
@@ -6605,15 +6850,10 @@ func saveAdminPassHash(hash string) error {
 }
 
 // recordAudit 追加一条后台操作记录（登录、改密、保存配置、拉黑等）。
-// 仅保留最近 maxAuditEvents 条；随 stats 持久化到 stats_audit 桶。
+// 明细交给统一落盘层（内存仅有界缓冲，批量刷盘 + 自动过期），仅保留最近 maxAuditEvents 条。
 func recordAudit(ip, action, detail string) {
-	statsMu.Lock()
-	defer statsMu.Unlock()
 	ev := AuditEvent{Time: beijingRFC3339(time.Now()), IP: ip, Action: action, Detail: detail}
-	stats.Audit = append(stats.Audit, ev)
-	if len(stats.Audit) > maxAuditEvents {
-		stats.Audit = stats.Audit[len(stats.Audit)-maxAuditEvents:]
-	}
+	auditLog.AppendValue(ev)
 }
 
 type loginFailEntry struct {
@@ -6895,6 +7135,192 @@ func startAutoMaintenance() {
 // buildProxy 构造反向代理。请求经判定链放行后，由它转发到路径中指定的上游。
 // 支持 http/https、查询参数、WebSocket；会统计上下行流量。
 // 不对普通大文件响应强制周期刷新；未知长度流由 ReverseProxy 自行及时刷新。
+
+// ---------------- 绝对 URL 重写（PlaybackInfo / Progress 等）----------------
+// Emby 可能返回不同上游主机的流地址，这里不要求与当前请求目标一致，统一改写成代理路径。
+// 匹配绝对 URL，避免过度匹配；同时跳过已经改写过的（含代理域名的）
+// 绝对 http(s) URL。
+var absURLRE = regexp.MustCompile(`https?://[^\s"'<>\\]+`)
+// 协议相对 URL（//host/path）。前置字符不能是 ':' 或单词字符，
+// 避免误伤 http:// 的尾部、JS 的 // 注释。仅接受带点的域名，降低误判。
+var protoRelURLRE = regexp.MustCompile(`(^|[^:\w])//([a-zA-Z0-9][a-zA-Z0-9._-]*\.[a-zA-Z]{2,})(:\d+)?(/[^\s"'<>\\]*)?`)
+
+// stripQueryParam 从原始查询串中移除指定参数（大小写不敏感），其余参数字节级保持原样。
+// 用于兼容某些第三方 Emby 服务：其前置网关见到 UserId 查询参数就返回 403 forbidden，
+// 而 PlaybackInfo 用 api_key / X-Emby-Token 已足够鉴权，UserId 属于可选参数。
+func stripQueryParam(rawQuery, name string) string {
+	if rawQuery == "" {
+		return rawQuery
+	}
+	prefix := strings.ToLower(name) + "="
+	parts := strings.Split(rawQuery, "&")
+	kept := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if strings.HasPrefix(strings.ToLower(p), prefix) {
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return strings.Join(kept, "&")
+}
+
+// makeGatewayURL 把一个 URL 改写成走网关的路径反代格式：
+// <网关>/<原scheme>://<原host><path>?<query>。
+// 目标是网关自身（或解析失败）时原样返回，保证幂等、不自我套娃。
+func makeGatewayURL(raw, proxyScheme, proxyHost string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || u.Scheme == "" {
+		return raw
+	}
+	if strings.EqualFold(u.Host, proxyHost) || strings.HasSuffix(u.Host, "."+proxyHost) {
+		return raw
+	}
+	path := u.EscapedPath()
+	if path == "" {
+		path = "/"
+	}
+	out := proxyScheme + "://" + proxyHost + "/" + u.Scheme + "://" + u.Host + path
+	if u.RawQuery != "" {
+		out += "?" + u.RawQuery
+	}
+	return out
+}
+
+func rewriteAbsoluteURLs(body []byte, proxyScheme, proxyHost string) []byte {
+	return rewriteAbsoluteURLsWithSource(body, proxyScheme, proxyHost, "body", "")
+}
+
+func rewriteAbsoluteURLsWithSource(body []byte, proxyScheme, proxyHost, source, rwIP string) []byte {
+	if len(body) == 0 || proxyHost == "" {
+		return body
+	}
+	proxyPrefix := proxyScheme + "://" + proxyHost
+	// ① 绝对 http(s) URL（后端分流地址绝大多数是这种）
+	body = absURLRE.ReplaceAllFunc(body, func(m []byte) []byte {
+		raw := string(m)
+		if strings.HasPrefix(raw, proxyPrefix) {
+			return m
+		}
+		out := makeGatewayURL(raw, proxyScheme, proxyHost)
+		if out == raw {
+			// 绝对地址但没被改写：若指向的是网关之外的主机，记为"未收口"。
+			if u, err := url.Parse(raw); err == nil && u.Host != "" &&
+				!strings.EqualFold(u.Host, proxyHost) && !strings.HasSuffix(u.Host, "."+proxyHost) {
+				recordRouteWatch("escaped", source, u.Host, u.EscapedPath(), rwIP)
+			}
+			return m
+		}
+		if u, err := url.Parse(raw); err == nil {
+			recordRouteWatch("rewritten", source, u.Host, u.EscapedPath(), rwIP)
+		}
+		return []byte(out)
+	})
+	// ② 协议相对 URL：//cdn.example.com/path（m3u8 / 部分接口常见）
+	body = protoRelURLRE.ReplaceAllFunc(body, func(m []byte) []byte {
+		lead := m[0]                    // 保留前置字符，避免破坏原文
+		raw := "https:" + string(m[1:]) // m[1:] 以 // 开头，按 https 补全
+		out := makeGatewayURL(raw, proxyScheme, proxyHost)
+		if out == raw {
+			return m
+		}
+		if u, err := url.Parse(raw); err == nil {
+			recordRouteWatch("rewritten", source, u.Host, u.EscapedPath(), rwIP)
+		}
+		return append([]byte{lead}, out...)
+	})
+	return body
+}
+
+func rewriteResponseBody(resp *http.Response) error {
+	if resp == nil || resp.Request == nil || resp.Body == nil {
+		return nil
+	}
+	c := currentCfg()
+	if c == nil || !c.RewriteURLOn {
+		return nil
+	}
+	// 明确的视频/音频/图片二进制流直接跳过，避免误读大文件；
+	// 其余类型（JSON、文本、JS、XML、m3u8、octet-stream、无类型）都尝试改写——
+	// 后端分流的播放列表与地址常以 m3u8 / octet-stream 返回，旧白名单会漏掉。
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	for _, b := range []string{"video/", "audio/", "image/", "font/", "application/zip", "application/pdf", "application/octet-stream-stream"} {
+		if strings.Contains(ct, b) {
+			return nil
+		}
+	}
+	// 限制大小，避免把媒体大文件读进内存
+	const maxBody = 4 << 20 // 4MB
+	if resp.ContentLength > maxBody {
+		return nil
+	}
+	limited := io.LimitReader(resp.Body, maxBody+1)
+	raw, err := io.ReadAll(limited)
+	if err != nil {
+		resp.Body.Close()
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return nil
+	}
+	if len(raw) > maxBody {
+		// 超过改写上限：把已读的 4MB 与未读的剩余流拼接后完整透传。
+		// 旧逻辑先 Close 再只回前 4MB，会把分块传输（无 Content-Length）的
+		// 直链/推流响应截断在 4MB 处，导致播放中断。现改为边读边续流，零截断。
+		resp.Body = io.NopCloser(io.MultiReader(bytes.NewReader(raw), resp.Body))
+		return nil
+	}
+	resp.Body.Close()
+	// 解压：仅处理 identity / gzip。其它编码（br/deflate）不解压直接改写会破坏响应，
+	// 一律原样透传，绝不删 Content-Encoding。
+	var body []byte
+	ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+	if ce == "" {
+		body = raw
+	} else if ce == "gzip" {
+		gr, err := gzip.NewReader(bytes.NewReader(raw))
+		if err != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return nil
+		}
+		body, err = io.ReadAll(gr)
+		gr.Close()
+		if err != nil {
+			resp.Body = io.NopCloser(bytes.NewReader(raw))
+			return nil
+		}
+		resp.Header.Del("Content-Encoding")
+	} else {
+		// br / deflate 等：原样返回，不做任何改写
+		resp.Body = io.NopCloser(bytes.NewReader(raw))
+		return nil
+	}
+	// 修复：优先使用 Rewrite 透传的网关访问地址（scheme://host，含端口）。
+	// 原实现用 resp.Request.Host，但该 Host 在 Rewrite 里已被改成上游 t.Host，
+	// 导致流地址被重写到上游而非网关，收口失效。context 无值时回退到原逻辑。
+	proxyScheme, proxyHost := "", ""
+	if v, ok := resp.Request.Context().Value(gatewayOriginCtxKey{}).(string); ok && v != "" {
+		if i := strings.Index(v, "://"); i > 0 {
+			proxyScheme, proxyHost = v[:i], v[i+3:]
+		}
+	}
+	if proxyHost == "" {
+		proxyHost = resp.Request.Host
+		if proxyHost == "" {
+			proxyHost = resp.Request.Header.Get("Host")
+		}
+	}
+	if proxyScheme == "" {
+		proxyScheme = "http"
+		if resp.Request.TLS != nil || strings.EqualFold(resp.Request.Header.Get("X-Forwarded-Proto"), "https") {
+			proxyScheme = "https"
+		}
+	}
+	rwIP, _ := resp.Request.Context().Value(clientIPCtxKey{}).(string)
+	rewritten := rewriteAbsoluteURLsWithSource(body, proxyScheme, proxyHost, "body", rwIP)
+	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
+	resp.ContentLength = int64(len(rewritten))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
+	return nil
+}
+
 func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
 	p := &httputil.ReverseProxy{
 		Transport: tr, FlushInterval: proxyFlushInterval, BufferPool: proxyBufPool,
@@ -6906,8 +7332,15 @@ func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
 			pr.Out.URL.Scheme = t.Scheme
 			pr.Out.URL.Host = t.Host
 			pr.Out.URL.Path = t.Path
-			pr.Out.URL.RawPath = ""
+			// 保留 parseTarget 设置的 RawPath（原始百分号编码），否则含中文/空格的
+			// CDN 签名路径会被二次编码成 %25 导致 403。
+			pr.Out.URL.RawPath = t.RawPath
 			pr.Out.URL.RawQuery = pr.In.URL.RawQuery
+			// 兼容第三方 Emby：其前置网关见到 UserId 查询参数就 403 forbidden。
+			// PlaybackInfo 用 api_key / X-Emby-Token 已能鉴权，UserId 为可选参数，剥离可绕过该限制。
+			if strings.Contains(strings.ToLower(pr.Out.URL.Path), "/playbackinfo") {
+				pr.Out.URL.RawQuery = stripQueryParam(pr.Out.URL.RawQuery, "UserId")
+			}
 			pr.Out.Host = t.Host
 			outIP := getClientIP(pr.In)
 			// Set 会覆盖同名头，无需先 Del
@@ -6920,22 +7353,63 @@ func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
 				pr.Out.Header.Set("X-Forwarded-Proto", "https")
 			}
 			rewriteOriginHeaders(pr.Out, t.Scheme, t.Host)
+
+			// 修复：把「用户实际访问网关的地址」透传给出站请求，供 ModifyResponse 重写绝对 URL。
+			// 直接用 pr.In.Host 而非 requestAccessHost：后者会去掉端口，收口后的 URL 需保留端口。
+			gwHost := pr.In.Host
+			if peer := peerAddrIP(pr.In); peer != nil && peer.IsLoopback() {
+				// 前面挂了 Nginx/CDN 回源时可采信 X-Forwarded-Host（仅在回环来源，防伪造）
+				if xfh := strings.TrimSpace(strings.Split(pr.In.Header.Get("X-Forwarded-Host"), ",")[0]); xfh != "" {
+					gwHost = xfh
+				}
+			}
+			gwScheme := "http"
+			if pr.In.TLS != nil || strings.EqualFold(strings.TrimSpace(pr.In.Header.Get("X-Forwarded-Proto")), "https") {
+				gwScheme = "https"
+			}
+			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), gatewayOriginCtxKey{}, gwScheme+"://"+gwHost))
+			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), clientIPCtxKey{}, getClientIP(pr.In)))
 		},
 		ModifyResponse: func(resp *http.Response) error {
+			// 对 PlaybackInfo / Progress 等响应做绝对 URL 重写，收口到代理路径
+			_ = rewriteResponseBody(resp)
 			// 纯转发：不包装 resp.Body。
 			// 仅改写 Location / Set-Cookie 中的上游域名，避免客户端跳回直连。
 			upHost := ""
 			if resp.Request != nil && resp.Request.URL != nil {
 				upHost = resp.Request.URL.Host
 			}
-			if loc := resp.Header.Get("Location"); loc != "" && upHost != "" {
-				if lu, err := url.Parse(loc); err == nil && lu.Host != "" && strings.EqualFold(lu.Host, upHost) {
-					lu.Scheme = ""
-					lu.Host = ""
-					if lu.Path == "" {
-						lu.Path = "/"
+			if loc := resp.Header.Get("Location"); loc != "" {
+				// 修复：后端分流常用 302 跳到 CDN/另一台主机；旧逻辑只改与当前上游
+				// 同主机的 Location，跨域跳转会漏走直连。这里把任何绝对 Location
+				// 统一收口到网关路径；相对 Location 原样保留（浏览器会相对网关解析）。
+				gwOrigin := ""
+				if v, ok := resp.Request.Context().Value(gatewayOriginCtxKey{}).(string); ok {
+					gwOrigin = v
+				}
+				locIP, _ := resp.Request.Context().Value(clientIPCtxKey{}).(string)
+				if gwOrigin != "" {
+					if i := strings.Index(gwOrigin, "://"); i > 0 {
+						if lu, err := url.Parse(loc); err == nil && lu.Host != "" {
+							out := makeGatewayURL(loc, gwOrigin[:i], gwOrigin[i+3:])
+							if out != loc {
+								resp.Header.Set("Location", out)
+								recordRouteWatch("rewritten", "location", lu.Host, lu.EscapedPath(), locIP)
+							} else if !strings.EqualFold(lu.Host, gwOrigin[i+3:]) && !strings.HasSuffix(lu.Host, "."+gwOrigin[i+3:]) {
+								// 绝对跳转目标既不是网关自身、又没被改写 => 客户端会直连，记漏走
+								recordRouteWatch("escaped", "location", lu.Host, lu.EscapedPath(), locIP)
+							}
+						}
 					}
-					resp.Header.Set("Location", lu.String())
+				} else if upHost != "" {
+					if lu, err := url.Parse(loc); err == nil && lu.Host != "" && strings.EqualFold(lu.Host, upHost) {
+						lu.Scheme = ""
+						lu.Host = ""
+						if lu.Path == "" {
+							lu.Path = "/"
+						}
+						resp.Header.Set("Location", lu.String())
+					}
 				}
 			}
 			if cks, ok := resp.Header["Set-Cookie"]; ok && len(cks) > 0 {
@@ -7851,13 +8325,7 @@ func adminHandler() http.HandlerFunc {
 			http.Error(w, "方法不支持", http.StatusMethodNotAllowed)
 			return
 		}
-		speedResultsMu.Lock()
-		list := make([]speedResult, len(speedResults))
-		copy(list, speedResults)
-		speedResultsMu.Unlock()
-		for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
-			list[i], list[j] = list[j], list[i]
-		}
+		list := readSpeedResultsFromDisk()
 		_ = json.NewEncoder(w).Encode(map[string]any{"items": list, "total": len(list)})
 	})
 
@@ -7874,13 +8342,7 @@ func adminHandler() http.HandlerFunc {
 		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req)
 
 		if req.Action == "records" {
-			reportRecordsMu.Lock()
-			list := make([]reportRecord, len(reportRecords))
-			copy(list, reportRecords)
-			reportRecordsMu.Unlock()
-			for i, j := 0, len(list)-1; i < j; i, j = i+1, j-1 {
-				list[i], list[j] = list[j], list[i]
-			}
+			list := readReportRecordsFromDisk()
 			cfg := cfgPtr.Load()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"items":     list,
@@ -7910,11 +8372,8 @@ func adminHandler() http.HandlerFunc {
 			return
 		}
 		if req.Action == "clearrec" {
-			reportRecordsMu.Lock()
-			reportRecords = nil
-			persistReportRecordsLocked()
+			reportLog.Clear()
 			clearReportPayloads()
-			reportRecordsMu.Unlock()
 			recordAudit(getClientIP(r), "report_clear_records", "清空上报记录")
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 			return
@@ -8092,6 +8551,7 @@ func adminHandler() http.HandlerFunc {
 		statsMu.Unlock()
 		invalidateStatsView()
 		persistStats(snap)
+		blockLog.Clear() // 拦截记录明细已在独立落盘桶，一并清空
 		recordAudit(getClientIP(r), "clear_stats", "清空全部统计与拦截记录")
 		if db != nil {
 			_ = db.Update(func(tx *bolt.Tx) error {
@@ -8286,10 +8746,18 @@ func runServer(port int, adminUser, adminPass, dbFile string) {
 	}
 	setAdminCred(adminUser, finalHash)
 
+	// 一次性迁移旧版"整包 JSON"日志桶到统一落盘层（幂等：迁移后删除旧桶）
+	migrateLegacyListBucket("stats_blocks", blockLog)
+	migrateLegacyListBucket("stats_audit", auditLog)
+	migrateLegacyListBucket("speed_results", speedLog)
+	migrateLegacyListBucket("report_records", reportLog)
+
 	loadStats()
 	loadSpeedResults()
 	loadSpeedTokens()
 	loadReportRecords()
+	startDiskLogFlusher()
+	defer flushAllDiskLogs() // 退出前把内存待写缓冲全部落盘
 	startReportRecordCleaner()
 	startSpeedTokenCleaner()
 	startStatsWorker()
@@ -8362,7 +8830,8 @@ func runServer(port int, adminUser, adminPass, dbFile string) {
 					errPageCtx{Code: "ua_block", Label: "User-Agent 在黑名单中"})
 				return
 			}
-			if len(acl.uaNeedles) > 0 && !uaAllowedACLLow(acl, uaLow) {
+			// 空 UA 不做白名单判定：没有 UA 的播放器不该被"未命中关键字"误拒。
+			if len(acl.uaNeedles) > 0 && uaLow != "" && !uaAllowedACLLow(acl, uaLow) {
 				if blockedRateLimited(ip) {
 					dropOrMinimal429(w)
 					return
@@ -8470,7 +8939,7 @@ func runServer(port int, adminUser, adminPass, dbFile string) {
 		}
 		// ===== 反爬早筛层（判定链之前）=====
 		// ① 蜜罐路径：正常客户端不会访问，命中即断连并自动拉黑
-		// ② 扫描器 UA / 空 UA：命中即断连并自动拉黑
+		// ② 扫描器 UA：命中即断连并自动拉黑（空 UA 放行，不拦播放器）
 		// ③ 单 IP 全局限速：超出速率或并发上限即断连（不拉黑，避免误伤 NAT 后的大量用户）
 		// 三项均为独立开关，关闭时完全不影响原有判定链。
 		guardCfg := currentCfg()
@@ -8877,8 +9346,21 @@ func buildStatsViewLocked() *statsView {
 		ensureDayMaps(d)
 		v.daily[k] = cloneDayStat(d)
 	}
-	v.blocks = append([]BlockEvent(nil), stats.Blocks...)
-	v.audit = append([]AuditEvent(nil), stats.Audit...)
+	v.blocks = make([]BlockEvent, 0)
+	v.audit = make([]AuditEvent, 0)
+	// 拦截记录、操作记录明细只存硬盘，读取时才加载（有 5 秒视图缓存，不会频繁读盘）
+	blockLog.Read(maxBlockEvents, func(raw []byte) {
+		var ev BlockEvent
+		if json.Unmarshal(raw, &ev) == nil {
+			v.blocks = append(v.blocks, ev)
+		}
+	})
+	auditLog.Read(maxAuditEvents, func(raw []byte) {
+		var ev AuditEvent
+		if json.Unmarshal(raw, &ev) == nil {
+			v.audit = append(v.audit, ev)
+		}
+	})
 	return v
 }
 
@@ -9305,6 +9787,37 @@ func registerExtraRoutes(mux *http.ServeMux) {
 		}
 		cw.Flush()
 		recordAudit(getClientIP(r), "blocks_export", fmt.Sprintf("导出拦截记录 %d 条", len(rows)))
+	})
+
+	// 分流收口自检：从硬盘（BoltDB）读取分流改写统计与最近事件。
+	mux.HandleFunc("/admin/api/routewatch", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		limit := 500
+		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 2000 {
+			limit = n
+		}
+		events, rewritten, escaped, total := readRouteWatchFromDisk(limit)
+		cfg := currentCfg()
+		keep := maxRouteWatchEvents
+		if cfg != nil && cfg.RouteKeep > 0 {
+			keep = cfg.RouteKeep
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"on":        cfg != nil && cfg.RewriteURLOn,
+			"rewritten": rewritten,
+			"escaped":   escaped,
+			"total":     rewritten + escaped,
+			"records":   total,
+			"keep":      keep,
+			"events":    events,
+		})
+	})
+
+	mux.HandleFunc("/admin/api/routewatch/clear", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		routeWatchLog.Clear()
+		recordAudit(getClientIP(r), "routewatch_clear", "清空分流记录")
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	})
 
 	mux.HandleFunc("/admin/api/ua-stats", func(w http.ResponseWriter, r *http.Request) {
@@ -10165,6 +10678,8 @@ body{background:var(--bg);color:var(--t);font:14px/1.5 -apple-system,"Segoe UI",
 .sb-sub{font-size:12px;color:var(--t3);font-weight:500;letter-spacing:.2px}
 .nav{list-style:none;padding:0 12px;flex:1;overflow-y:auto}
 .nav-i{display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:8px;color:var(--t2);cursor:pointer;margin-bottom:4px;border:0;background:transparent;font:inherit;font-size:14px;width:100%;text-align:left;transition:.2s}
+.nav-sec{padding:16px 16px 5px;font-size:11px;font-weight:700;color:var(--t3);letter-spacing:.12em;user-select:none;list-style:none}
+.nav-sec:first-child{padding-top:6px}
 .nav-i:hover{background:#f1f5f9;color:var(--t)}
 .nav-i.on{background:var(--ps);color:var(--pd);font-weight:600}
 .nav-i svg{width:18px;height:18px;flex-shrink:0;opacity:.75}
@@ -10190,7 +10705,7 @@ body{background:var(--bg);color:var(--t);font:14px/1.5 -apple-system,"Segoe UI",
 .card:hover{box-shadow:0 8px 24px -4px rgba(15,23,42,.08);transform:translateY(-2px)}
 .ch{display:flex;justify-content:space-between;margin-bottom:20px;gap:16px;flex-wrap:wrap;align-items:flex-start}
 .ct{font-size:16px;font-weight:600;color:var(--t);letter-spacing:-.2px}
-.cd{font-size:13px;color:var(--t3);margin-top:4px}
+.cd{font-size:13.5px;color:var(--t2);margin-top:6px;line-height:1.7}
 .g2{display:grid;grid-template-columns:1fr 1fr;gap:24px}
 .g2 .card{margin-bottom:0}
 .g3{display:grid;grid-template-columns:2fr 1fr;gap:24px}
@@ -10222,14 +10737,14 @@ body{background:var(--bg);color:var(--t);font:14px/1.5 -apple-system,"Segoe UI",
 .row{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:16px 0;border-top:1px solid var(--bd)}
 .row:first-child{border-top:0;padding-top:0}
 .rl{font-size:14px;font-weight:600;color:var(--t)}
-.rd{font-size:13px;color:var(--t3);margin-top:4px}
+.rd{font-size:13.5px;color:var(--t2);margin-top:6px;line-height:1.75}
 .sw{position:relative;width:48px;height:28px;flex-shrink:0}
 .sw input{opacity:0;width:0;height:0}
 .tr2{position:absolute;cursor:pointer;inset:0;background:#cbd5e1;border-radius:99px;transition:.3s cubic-bezier(0.4, 0, 0.2, 1)}
 .tr2::after{content:"";position:absolute;height:22px;width:22px;left:3px;bottom:3px;background:#fff;border-radius:50%;transition:.3s cubic-bezier(0.4, 0, 0.2, 1);box-shadow:0 1px 3px rgba(0,0,0,.15)}
 .sw input:checked+.tr2{background:var(--p)}
 .sw input:checked+.tr2::after{transform:translateX(20px)}
-.hint{font-size:12.5px;color:var(--t3);margin-top:8px;line-height:1.6}
+.hint{font-size:13px;color:var(--t2);margin-top:8px;line-height:1.75}
 .emp{padding:48px 20px;text-align:center;color:var(--t3);font-size:14px}
 .emp b{display:block;color:var(--t2);font-size:15px;margin-bottom:6px}
 .pill{display:inline-flex;align-items:center;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap}
@@ -10407,7 +10922,7 @@ td[data-label="访问路径"] .cell-v{display:inline-block;max-width:280px;overf
   .ss{font-size:11px}
   .ch{margin-bottom:12px}
   .ct{font-size:15px}
-  .cd{font-size:12px}
+  .cd{font-size:13px}
   .flt{gap:4px;padding-bottom:4px}
   .filter{padding:8px 6px;font-size:12.5px;border-radius:8px}
   .btn{min-height:40px;padding:10px 16px}
@@ -10520,6 +11035,30 @@ html[data-theme="dark"] .act-tag.warn{background:#3a2415;color:#fdba74}
 .tl-i.block .tl-d{background:var(--d)}
 .tl-i.skip .tl-d{background:var(--t3)}
 .tl-i.skip{opacity:.45}
+/* ===== 说明文字系统：帮助框 / 要点 / 术语 / 分组 ===== */
+.gtip{position:fixed;z-index:999;max-width:min(680px,92vw);background:#111a2b;color:#e6edf7;font-size:12px;line-height:1.65;padding:8px 12px;border-radius:8px;pointer-events:none;display:none;word-break:break-all;box-shadow:0 10px 30px rgba(15,23,42,.35);border:1px solid #2a3a55}
+.help-box{margin:14px 0 4px;padding:12px 14px;border-radius:10px;font-size:13px;line-height:1.75;color:var(--t2);background:rgba(59,130,246,.07);border:1px solid rgba(59,130,246,.22)}
+.help-box b{color:var(--pd)}
+.help-box.warn{background:rgba(245,158,11,.08);border-color:rgba(245,158,11,.28)}
+.help-box.warn b{color:#b45309}
+.help-list{margin:8px 0 0;padding:0;list-style:none;font-size:12.5px;line-height:1.8;color:var(--t2)}
+.help-list li{position:relative;padding-left:15px;margin-top:3px}
+.help-list li::before{content:"";position:absolute;left:2px;top:.72em;width:5px;height:5px;border-radius:50%;background:var(--p);opacity:.75}
+.help-list li b{color:var(--t);font-weight:600}
+.help-list li.warn::before{background:var(--w)}
+.term{color:var(--pd);font-weight:600}
+html[data-theme="dark"] .help-box{background:rgba(59,130,246,.1);border-color:#2a4a7a}
+html[data-theme="dark"] .help-box.warn{background:rgba(245,158,11,.1);border-color:#5a4318}
+.set-group{display:flex;align-items:center;gap:10px;margin:26px 0 4px;padding-bottom:9px;border-bottom:1px solid var(--bd);font-size:14px;font-weight:700;color:var(--t);letter-spacing:.2px}
+.set-group:first-of-type{margin-top:6px}
+.set-group .sgd{width:9px;height:9px;border-radius:3px;background:var(--p);flex-shrink:0}
+.set-group .sgd.g{background:var(--ok)}
+.set-group .sgd.a{background:var(--w)}
+.set-group .sgd.v{background:#8b5cf6}
+.set-group .sg-sub{font-size:12px;font-weight:500;color:var(--t2);margin-left:2px}
+.set-group .sg-sub::before{content:"·";margin-right:8px;color:var(--t3)}
+html[data-theme="dark"] .set-group .sg-sub{color:var(--t2)}
+/* ===== 说明文字系统结束 ===== */
 .tl-n{font-weight:600;color:var(--t);min-width:96px;flex-shrink:0}
 .tl-v{color:var(--t2);flex:1;word-break:break-word}
 .tl-res{margin-top:14px;padding:12px 14px;border-radius:10px;font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:8px}
@@ -10569,6 +11108,95 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
 .pgbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;font-size:12.5px;color:var(--t3);flex-wrap:wrap}
 .pgbar .acts{margin-top:0}
 @media(max-width:600px){.hm{gap:2px}.hm-cell{height:16px}.hm-h{font-size:9.5px}}
+
+/* ============================================================
+   Apple HIG 重构层（Human Interface Guidelines + Liquid Glass）
+   系统色板 · SF 字体栈 · 毛玻璃导航 · 克制动效 · 4.5:1 对比
+   ============================================================ */
+:root{
+  --p:#007aff;--pd:#0062cc;--ps:rgba(0,122,255,.12);
+  --d:#ff3b30;--w:#ff9500;--ok:#34c759;
+  --bg:#f5f5f7;--bd:rgba(0,0,0,.08);
+  --t:#1d1d1f;--t2:#48484a;--t3:#8e8e93;
+}
+html[data-theme="dark"]{
+  --bg:#000;--card:#1c1c1e;--bd:rgba(255,255,255,.12);
+  --t:#f5f5f7;--t2:#aeaeb2;--t3:#8e8e93;
+  --p:#0a84ff;--pd:#409cff;--ps:rgba(10,132,255,.22);
+  --d:#ff453a;--w:#ff9f0a;--ok:#30d158;
+}
+body{font:15px/1.47 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Helvetica Neue","Microsoft YaHei",sans-serif;-webkit-font-smoothing:antialiased;letter-spacing:-.01em}
+/* 导航与顶栏：Liquid Glass 毛玻璃 */
+.tb{background:rgba(255,255,255,.72);backdrop-filter:saturate(180%) blur(20px);-webkit-backdrop-filter:saturate(180%) blur(20px)}
+.sb{background:rgba(255,255,255,.82);backdrop-filter:saturate(180%) blur(20px);-webkit-backdrop-filter:saturate(180%) blur(20px)}
+html[data-theme="dark"] .tb{background:rgba(28,28,30,.72)}
+html[data-theme="dark"] .sb{background:rgba(28,28,30,.82)}
+html[data-theme="dark"] .card,html[data-theme="dark"] .tb,html[data-theme="dark"] .sb,html[data-theme="dark"] .stc{background:var(--card)}
+/* 卡片：Bento 大圆角 + 柔和阴影，悬停克制（不浮起） */
+.card{border-radius:18px;box-shadow:0 1px 3px rgba(0,0,0,.05),0 8px 24px rgba(0,0,0,.04)}
+.card:hover{transform:none;box-shadow:0 2px 6px rgba(0,0,0,.06),0 12px 32px rgba(0,0,0,.07)}
+.stc{border-radius:18px}
+/* 按钮：iOS 填充式，弱化描边 */
+.btn{border-radius:12px;font-weight:600;letter-spacing:-.01em}
+.btn.b{background:var(--p);box-shadow:none}
+.btn.b:hover{background:var(--pd);box-shadow:none}
+.btn.g{background:rgba(120,120,128,.12);border-color:transparent;color:var(--t)}
+.btn.g:hover{background:rgba(120,120,128,.2);border-color:transparent;color:var(--t)}
+.btn.d{background:rgba(255,59,48,.1);border-color:transparent}
+.btn.d:hover{background:rgba(255,59,48,.18)}
+html[data-theme="dark"] .btn.g{background:rgba(120,120,128,.26)}
+html[data-theme="dark"] .btn.g:hover{background:rgba(120,120,128,.36)}
+html[data-theme="dark"] .btn.d{background:rgba(255,69,58,.18);border-color:transparent}
+/* 输入：iOS 填充式灰底，聚焦蓝环 */
+.inp,.tarea{background:rgba(120,120,128,.1);border-color:transparent;border-radius:12px}
+.inp:focus,.tarea:focus{background:var(--card);border-color:var(--p)}
+html[data-theme="dark"] .inp,html[data-theme="dark"] .tarea{background:rgba(120,120,128,.26);border-color:transparent}
+html[data-theme="dark"] .inp:focus,html[data-theme="dark"] .tarea:focus{background:#2c2c2e;border-color:var(--p)}
+/* 开关：iOS 绿 */
+.sw input:checked+.tr2{background:var(--ok)}
+/* 网关设置标签：iOS 分段控件 */
+.set-tabs{background:rgba(120,120,128,.12);padding:3px;border-radius:12px;gap:2px;width:max-content;max-width:100%}
+.set-tab{border:0;background:transparent;border-radius:9px;padding:7px 16px}
+.set-tab:hover{background:transparent;color:var(--t);border:0}
+.set-tab.on{background:var(--card);color:var(--t);box-shadow:0 1px 4px rgba(0,0,0,.14);border:0}
+html[data-theme="dark"] .set-tabs{background:rgba(120,120,128,.26)}
+html[data-theme="dark"] .set-tab.on{background:#636366;color:#fff}
+/* 统计卡色条换系统色 */
+.stc.b::before{background:var(--p)}
+.stc.g::before{background:var(--ok)}
+.stc.r::before,.stc.rx::before{background:var(--w)}
+/* 表格：透明表头 + hairline 分隔 */
+th{background:transparent;color:var(--t3);font-weight:600}
+html[data-theme="dark"] th{background:transparent}
+/* 分页按钮 */
+.pager button{border-radius:10px;border-color:transparent;background:rgba(120,120,128,.12)}
+.pager button:hover:not(:disabled){background:var(--p);border-color:transparent}
+/* 品牌图标：系统蓝渐变 */
+.sb-brand-icon{background:linear-gradient(135deg,#007aff,#5ac8fa);color:#fff}
+/* 悬浮提示：深色玻璃 */
+.gtip{background:rgba(24,24,26,.88);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);border:1px solid rgba(255,255,255,.1)}
+/* 系统级缓动 */
+*{transition-timing-function:cubic-bezier(0.25,0.1,0.25,1)!important}
+/* 尊重系统"减弱动态效果"设置 */
+@media (prefers-reduced-motion:reduce){
+  *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important}
+}
+
+/* ============================================================
+   说明层级：标题醒目（大字、深色），解释弱化（小一号、浅色），
+   说明文字直接显示，不再折叠收纳
+   ============================================================ */
+.rl{font-size:14px;font-weight:600;color:var(--t)}
+.rd{font-size:12px;color:var(--t3);margin-top:4px;line-height:1.7}
+.cd{font-size:12px;color:var(--t3);margin-top:4px;line-height:1.7}
+.help-list{margin:6px 0 0;padding:0;list-style:none;font-size:12px;line-height:1.7;color:var(--t3)}
+.help-list b{color:var(--t2);font-weight:600}
+/* 「允许访问的域名」编辑区按需展开（功能性折叠，与说明无关）；
+   用 display 切换，避免 grid 0fr 残留灰色空横条 */
+.row-more{display:none;margin-top:10px}
+.row-more.open{display:block}
+.more-inner{padding:10px 14px;background:rgba(120,120,128,.08);border-radius:12px;margin-top:8px;font-size:12.5px;color:var(--t2);line-height:1.65}
+html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
 </style>
 </head>
 <body>
@@ -10580,12 +11208,18 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
 </div>
 <ul class="nav">
 <li><button class="nav-i on" data-t="overview"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>概览</button></li>
-<li><button class="nav-i" data-t="realtime"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/></svg>实时监控</button></li>
+<li class="nav-sec">数据</li>
 <li><button class="nav-i" data-t="traffic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 3v18h18"/><path d="M7 14l4-4 4 4 5-6"/></svg>流量请求</button></li>
+<li><button class="nav-i" data-t="realtime"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2"/></svg>实时监控</button></li>
+<li class="nav-sec">安全</li>
 <li><button class="nav-i" data-t="blocks"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>拦截记录</button></li>
 <li><button class="nav-i" data-t="audit"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3 8-8"/><path d="M20 12v6a2 2 0 01-2 2H6a2 2 0 01-2-2V6a2 2 0 012-2h9"/></svg>操作记录</button></li>
+<li class="nav-sec">播放</li>
+<li><button class="nav-i" data-t="routewatch"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 12h16M4 12l4-4M4 12l4 4M20 12l-4-4M20 12l-4 4"/></svg>分流收口</button></li>
+<li class="nav-sec">工具</li>
 <li><button class="nav-i" data-t="speedm"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M13 2L3 14h7l-1 8 10-12h-7l1-8z"/></svg>测速管理</button></li>
 <li><button class="nav-i" data-t="report"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12"/><path d="M7 10l5-7 5 7"/><path d="M4 17v2a2 2 0 002 2h12a2 2 0 002-2v-2"/></svg>数据上报</button></li>
+<li class="nav-sec">配置</li>
 <li><button class="nav-i" data-t="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M12 1v2M12 21v2M4.2 4.2l1.4 1.4M18.4 18.4l1.4 1.4M1 12h2M21 12h2M4.2 19.8l1.4-1.4M18.4 5.6l1.4-1.4"/></svg>网关设置</button></li>
 </ul>
 <div class="sb-f" style="display:flex;align-items:center;justify-content:space-between;gap:8px">
@@ -10694,7 +11328,7 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
 <div class="card accent-region"><div class="ch"><div><h2 class="ct">地区来源分布</h2><div class="cd">按当前时间范围汇总</div></div></div><div id="regionDist"></div></div>
 </div>
 <div class="g2" style="margin-top:22px">
-<div class="card accent-ua"><div class="ch"><div><h2 class="ct">客户端分布</h2><div class="cd">按 User-Agent 归类 · 点击行查看原始 UA 采样，识别「其他」里的请求</div></div></div><div id="uaDist"></div></div>
+<div class="card accent-ua"><div class="ch"><div><h2 class="ct">客户端分布</h2><div class="cd">按 User-Agent 归类 · 点击某一行可查看原始 UA 采样，弄清「其他」里都是什么</div></div></div><div id="uaDist"></div></div>
 <div class="card accent-heat"><div class="ch"><div><h2 class="ct">时段热力图</h2><div class="cd" id="hourHeatSub">粒度随时间范围变化：单日按小时 · ≤31 天按天 · 更长按月</div></div></div><div class="hm-wrap" id="hourHeat"></div></div>
 </div>
 </section>
@@ -10708,6 +11342,21 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
 <div class="card">
 <div class="ch"><div><h2 class="ct">实时请求流</h2><div class="cd" id="rtStatus">进入页面才开始收集，退出即清空</div></div></div>
 <div class="table-wrap"><table><thead><tr><th>时间</th><th>IP</th><th>地区</th><th>客户端</th><th>上游主机</th><th>路径</th></tr></thead><tbody id="rtTable"></tbody></table></div>
+</div>
+</section>
+
+<section id="routewatch" class="pg">
+<div class="card" id="rwVerdictCard" style="margin-bottom:18px">
+  <div class="ch"><div><h2 class="ct">分流收口状态</h2><div class="cd">检测后端返回的播放地址有没有一起走反代 · 播放一次视频后再回来看结果</div></div>
+  <button type="button" class="btn b s" id="rwRefresh">刷新</button></div>
+  <div id="rwVerdict" style="padding:12px 4px 4px;text-align:center"></div>
+  <div id="rwStats" style="display:flex;justify-content:center;gap:10px;padding:6px 0 4px;flex-wrap:wrap"></div>
+</div>
+<div class="card">
+<div class="ch"><div><h2 class="ct">分流明细</h2><div class="cd">记录保存在硬盘，重启不丢 · <b class="term">已收口</b> = 地址已走网关；<b class="term">未收口</b> = 没走网关，需检查白名单和「绝对 URL 重写」开关</div></div><button type="button" class="btn s" id="rwClear">清空记录</button></div>
+<div id="rwMeta" style="font-size:12px;color:var(--t3);margin-bottom:10px"></div>
+<div class="table-wrap"><table><thead><tr><th>时间</th><th>状态</th><th>来源</th><th>目标主机</th><th>来源 IP</th><th>路径</th></tr></thead><tbody id="rwTable"></tbody></table></div>
+<div id="rwPager"></div>
 </div>
 </section>
 <section id="blocks" class="pg">
@@ -10872,7 +11521,12 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
   <div class="fi"><label class="fl">目标 Chat ID</label><div class="hint" style="margin-bottom:8px">Telegram chat_id 等，模板里用 {{chat_id}} 引用，不写死在模板中</div><input id="dailyChatId" class="inp m" type="text" placeholder="例如 7602361274 或 @channel"></div>
   <div class="fi"><label class="fl">日报 Token</label><div class="hint" style="margin-bottom:8px">以 Bearer Authorization 头随请求发送；Telegram 不需要，留空即可</div><input id="dailyTmplToken" class="inp m" type="text" placeholder="可选"></div>
   <div class="fi"><label class="fl">日报 Content-Type</label><div class="hint" style="margin-bottom:8px">请求体类型：Telegram 用 application/json；Bark 用 text/plain；钉钉/企微机器人用 application/json</div><select id="dailyTmplType" class="inp m" style="width:auto"><option value="text/plain">text/plain</option><option value="text/markdown">text/markdown</option><option value="application/json">application/json</option><option value="application/x-www-form-urlencoded">application/x-www-form-urlencoded</option></select></div>
-  <div class="fi"><label class="fl">消息模板（自定义格式）</label><div class="hint" style="margin-bottom:8px">占位符：{{date}}、{{node}}、{{note}}、{{requests}}、{{up}}、{{down}}、{{total}}、{{blocked}}、{{blocked_cn}}、{{blocked_wl}}、{{blocked_ban}}、{{blocked_ua}}、{{ips_top}}、{{ip_bytes_top}}、{{hosts_top}}、{{countries_top}}（*_top 挤在一行）；{{ips_top_lines}}、{{ip_bytes_top_lines}}、{{hosts_top_lines}}、{{countries_top_lines}}（每项一行，更适合 IM 展示）。模板为 JSON 时（如 Telegram）值会自动转义，可放心使用多行占位符；配合 "parse_mode":"HTML" 可用 &lt;b&gt;、&lt;code&gt; 标签美化</div>
+  <div class="fi"><label class="fl">消息模板（自定义格式）</label><ul class="help-list" style="margin-bottom:10px">
+      <li>常用占位符：<b>{{date}} {{node}} {{note}} {{requests}} {{up}} {{down}} {{total}} {{blocked}}</b></li>
+      <li>拦截细分：{{blocked_cn}}、{{blocked_wl}}、{{blocked_ban}}、{{blocked_ua}}</li>
+      <li>排行（挤一行）：{{ips_top}}、{{ip_bytes_top}}、{{hosts_top}}、{{countries_top}}；改成 *_lines 则每项一行，更适合 IM 展示</li>
+      <li>模板为 JSON 时（如 Telegram）值会自动转义，可放心使用多行占位符；配合 "parse_mode":"HTML" 可用 &lt;b&gt;、&lt;code&gt; 标签美化</li>
+    </ul>
     <div class="hint" style="margin-bottom:8px">模板留空时定时任务会使用<span style="color:#15803d;font-weight:600">内置默认模板</span>（Telegram HTML 格式）。也可在下方修改后保存</div>
     <textarea id="dailyTmpl" class="inp m" rows="8" style="width:100%;font-family:var(--mono,monospace);font-size:12.5px" placeholder="留空则使用内置默认模板"></textarea></div>
   <div class="acts" style="display:flex;gap:10px;flex-wrap:wrap">
@@ -10930,17 +11584,60 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
 
 <div class="set-pane" id="pane-acl">
   <div class="card" style="margin-bottom:0;">
-    <div class="ch"><div><h2 class="ct">安全与访问控制</h2><div class="cd">代理转发的准入规则；保存后立即生效并预编译匹配</div></div></div>
-    <div class="row"><div><div class="rl">仅允许中国大陆 IP</div><div class="rd">非大陆来源将被拒绝</div></div><label class="sw"><input type="checkbox" id="chinaOnly"><span class="tr2"></span></label></div>
-    <div class="fi"><label class="fl">UA 黑名单</label><div class="hint" style="margin-bottom:8px">每行一个关键字，大小写不敏感，命中即拒绝（优先于白名单）。建议只放搜索引擎/社交爬虫或你不想要的客户端。扫描工具交给上方「扫描器 UA 拦截」，两边不重复。留空表示不启用</div><textarea id="blockedUAs" class="tarea" placeholder="如 Googlebot、bingbot；留空并保存可关闭"></textarea></div>
-    <div class="fi"><label class="fl">UA 白名单</label><div class="hint" style="margin-bottom:8px">每行一个关键字，留空表示不限制</div><textarea id="allowedUAs" class="tarea" placeholder="Infuse&#10;Emby"></textarea></div>
-    <div class="row"><div><div class="rl">禁止 IP 直连 / 访问域名白名单</div><div class="rd">开启后，只有通过下方允许的域名访问代理才被放行；用服务器 IP、localhost 或其它域名访问一律返回 403。管理后台 /admin/、健康检查 /health、测速链接与 favicon 等页面元素不受限制，不会被锁在门外</div></div><label class="sw"><input type="checkbox" id="hostGuardOn"><span class="tr2"></span></label></div>
-    <div class="fi"><label class="fl">允许访问的域名</label><div class="hint" style="margin-bottom:8px">每行一个，支持 *.example.com 通配；也可直接粘贴完整网址（会自动忽略 https:// 与路径）。留空表示只禁止 IP / localhost 直连，任意域名均可访问。前面挂了 Nginx / CDN 时，请回传 X-Forwarded-Host 或保留原始 Host，否则后端看到的会是回环 IP。注意：只填根域不会放行子域，用到的子域请逐个添加或改用通配</div><textarea id="allowedHosts" class="tarea" placeholder="emby.example.com&#10;*.example.com"></textarea><div class="hint" id="curHostHint" style="margin-top:8px;color:var(--pd)">当前访问域名：加载中…</div></div>
-    <div style="border-top:1px dashed var(--bd);margin:16px 0 12px"></div>
-    <div class="ch" style="margin-bottom:6px"><div><h2 class="ct" style="font-size:15px">反爬加固（早筛层）</h2><div class="cd">在判定链之前执行，命中后直接断开连接、不返回任何页面；只作用于代理转发路径，/admin/、/health、/speed/ 与页面图标不受影响</div></div></div>
-    <div class="row"><div><div class="rl">蜜罐路径拦截</div><div class="rd">命中 /.env、/wp-login.php、/phpmyadmin、/.git/config 等正常客户端永不访问的路径时立即断连，并把来源 IP 自动写入黑名单（可在上方 IP 黑名单里移除）。真实用户不可能踩到，几乎零误伤</div></div><label class="sw"><input type="checkbox" id="honeypotOn"><span class="tr2"></span></label></div>
-    <div class="row"><div><div class="rl">扫描器 UA 拦截</div><div class="rd">专门拦扫描工具：sqlmap / nmap / nuclei 等命中即断连并自动拉黑；curl / python-requests 等只断连不拉黑；空 UA 断连不拉黑。搜索引擎爬虫请用下方 UA 黑名单，两边不重复</div></div><label class="sw"><input type="checkbox" id="scanGuardOn"><span class="tr2"></span></label></div>
-    <div class="row"><div><div class="rl">单 IP 全局限速</div><div class="rd">统计所有请求（不只是被拦截的），超出速率或并发上限直接断连，用于压住目录爆破与批量探测。只断连不拉黑，避免误伤同一 NAT 后的多个用户</div></div><label class="sw"><input type="checkbox" id="rateLimitOn"><span class="tr2"></span></label></div>
+    <div class="ch"><div><h2 class="ct">安全与访问控制</h2><div class="cd">决定「谁能访问、能访问什么」· 保存后立即生效，无需重启</div></div></div>
+
+    <div class="help-box"><b>先看这里</b>：本页设置只作用于代理转发（看视频、走网页），不影响管理后台登录；改完记得点最下方的<b>保存设置</b>。</div>
+
+    <div class="set-group"><span class="sgd"></span>访客准入<span class="sg-sub">什么 IP、什么域名能进来</span></div>
+    <div class="row"><div><div class="rl">仅允许中国大陆 IP</div><div class="rd">非中国大陆来源直接拒绝。局域网与本机地址始终放行，不受此开关影响。</div></div><label class="sw"><input type="checkbox" id="chinaOnly"><span class="tr2"></span></label></div>
+    <div class="row"><div><div class="rl">禁止 IP 直连 / 访问域名白名单</div><div class="rd">开启后，只有「允许访问的域名」里的域名能打开代理；用服务器 IP、localhost 或其它域名访问一律返回 403。</div>
+      <ul class="help-list">
+        <li>管理后台 <b>/admin/</b>、健康检查 <b>/health</b>、测速页与 favicon 不受限，不会被锁在门外</li>
+        <li class="warn">前面挂了 Nginx / CDN 时，需回传 <b>X-Forwarded-Host</b> 或保留原始 Host，否则后端只能看到回环地址</li>
+      </ul>
+    </div><label class="sw"><input type="checkbox" id="hostGuardOn"><span class="tr2"></span></label></div>
+    <div class="fi" id="hostFields"><label class="fl">允许访问的域名</label><button type="button" class="btn g s" id="hostEditBtn" style="margin-left:10px">编辑列表</button>
+      <div class="row-more" id="hostMore"><div class="more-inner">
+      <ul class="help-list" style="margin-bottom:10px">
+        <li>每行一个，支持 <b>*.example.com</b> 通配；直接粘贴完整网址会自动去掉 https:// 和路径</li>
+        <li>留空 = 只禁止 IP / localhost 直连，任意域名均可访问</li>
+        <li class="warn">只填根域<b>不会</b>放行子域，用到的子域请逐个添加，或改用通配</li>
+      </ul>
+      <textarea id="allowedHosts" class="tarea" placeholder="emby.example.com&#10;*.example.com"></textarea>
+      <div class="hint" id="curHostHint" style="margin-top:8px;color:var(--pd)">当前访问域名：加载中…</div>
+      </div></div>
+    </div>
+
+    <div class="set-group"><span class="sgd v"></span>客户端过滤<span class="sg-sub">按 User-Agent 决定放行或拒绝</span></div>
+    <div class="fi"><label class="fl">UA 黑名单</label>
+      <ul class="help-list" style="margin-bottom:10px">
+        <li>每行一个关键字，大小写不敏感，命中即拒绝，<b>优先于白名单</b></li>
+        <li>建议只放搜索引擎 / 社交爬虫，或你不想要的客户端；扫描工具交给下方「扫描器 UA 拦截」，两边不重复</li>
+        <li>留空 = 不启用</li>
+      </ul>
+      <textarea id="blockedUAs" class="tarea" placeholder="如 Googlebot、bingbot；留空并保存可关闭"></textarea>
+    </div>
+    <div class="fi"><label class="fl">UA 白名单</label><div class="hint" style="margin-bottom:8px">每行一个关键字，命中才放行；留空 = 不限制</div><textarea id="allowedUAs" class="tarea" placeholder="Infuse&#10;Emby"></textarea></div>
+
+    <div class="set-group"><span class="sgd g"></span>推流与收口<span class="sg-sub">让后端返回的播放地址也一起走反代</span></div>
+    <div class="row"><div><div class="rl">绝对 URL 重写</div><div class="rd">把响应里的完整地址（http://上游/…）改写成走本代理的路径。<b>后端返回的推流、分流地址要一起走反代，靠的就是它</b>，请保持开启。</div></div><label class="sw"><input type="checkbox" id="rewriteURLOn"><span class="tr2"></span></label></div>
+    <div class="row"><div><div class="rl">分流记录保留条数</div><div class="rd">分流检测记录保存在硬盘，重启不丢；超过条数自动删除最旧的。0 = 默认 2000，最大 20000。可在「分流收口」页查看明细或一键清空。</div></div><input type="number" id="routeKeep" class="inp m" min="0" max="20000" step="100" value="2000" style="width:120px"></div>
+
+    <div class="set-group"><span class="sgd a"></span>反爬加固<span class="sg-sub">在判定链之前抢先拦截，命中直接断开连接</span></div>
+    <div class="row"><div><div class="rl">蜜罐路径拦截</div><div class="rd">命中 /.env、/wp-login.php、/.git/config 等正常客户端永不访问的路径时，立即断开并把来源 IP 自动拉黑。</div>
+      <ul class="help-list">
+        <li>真实用户不可能点到这些路径，几乎零误伤</li>
+        <li>自动拉黑的 IP 可在下方「IP 黑名单」里移除</li>
+      </ul>
+    </div><label class="sw"><input type="checkbox" id="honeypotOn"><span class="tr2"></span></label></div>
+    <div class="row"><div><div class="rl">扫描器 UA 拦截</div><div class="rd">专门拦扫描工具，按 UA 分级处理：</div>
+      <ul class="help-list">
+        <li><b>sqlmap / nmap / nuclei</b> 等扫描器 → 断连并自动拉黑</li>
+        <li><b>curl / python-requests</b> 等脚本 → 只断连，不拉黑</li>
+        <li>空 UA → 只断连，不拉黑；搜索引擎爬虫请用上方「UA 黑名单」，两边不重复</li>
+      </ul>
+    </div><label class="sw"><input type="checkbox" id="scanGuardOn"><span class="tr2"></span></label></div>
+    <div class="row"><div><div class="rl">单 IP 全局限速</div><div class="rd">统计每个 IP 的全部请求（不只被拦截的），超出速率或并发上限就断连。只断连不拉黑，避免误伤同一宽带（NAT）后面的多个用户。</div></div><label class="sw"><input type="checkbox" id="rateLimitOn"><span class="tr2"></span></label></div>
     <div class="fi" id="rateFields" style="display:none">
       <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:12px">
         <div><label class="fl">每秒请求数</label><input id="ratePerSec" class="inp m" type="number" min="1" max="10000" placeholder="30"></div>
@@ -10950,9 +11647,17 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
       <div class="hint" style="margin-top:8px">留空即使用默认值 30 / 60 / 64。播放高清视频建议并发不低于 32；填 0 或负数会被忽略</div>
     </div>
 
-    <div class="fi"><label class="fl">上游域名白名单（可反代到的目标）</label><div class="hint" style="margin-bottom:8px">每行一条，http(s):// 前缀可省略。支持：域名（如 example.com，自动匹配根域名）、通配（*.cdn.example.com）、完整域名+路径（如 example.com/emby，仅放行该路径前缀）、IP:端口+路径（如 1.2.3.4:8096/emby，端口参与匹配）。限制路径里能反代到哪些上游主机，与上面的访问域名无关</div><textarea id="whitelist" class="tarea" placeholder="example.com&#10;*.cdn.example.com&#10;example.com/emby&#10;1.2.3.4:8096/emby"></textarea></div>
-    <div class="fi"><label class="fl">IP 黑名单</label><div class="hint" style="margin-bottom:8px">每行一个 IP，支持 CIDR</div><textarea id="banList" class="tarea" placeholder="1.1.1.1"></textarea></div>
-    <div class="fi"><label class="fl">后台访问来源</label><div class="hint" style="margin-bottom:8px">留空表示不限制；填写后只有这些 IP/CIDR 能打开管理后台（不影响代理转发）。保存时会校验本机 IP 是否在列表内，避免把自己锁在门外。</div><textarea id="adminAllow" class="tarea" style="min-height:70px" placeholder="192.168.1.0/24&#10;203.0.113.8"></textarea></div>
+    <div class="set-group"><span class="sgd"></span>上游与 IP 名单<span class="sg-sub">限制能反代到哪、拒绝哪些来源</span></div>
+    <div class="fi"><label class="fl">上游域名白名单（可反代到的目标）</label>
+      <ul class="help-list" style="margin-bottom:10px">
+        <li>限制「路径里能反代到哪些上游主机」，与上面的访问域名无关；每行一条，http(s):// 前缀可省略</li>
+        <li><b>example.com</b> → 该根域名；<b>*.cdn.example.com</b> → 通配子域</li>
+        <li><b>example.com/emby</b> → 只放行该路径前缀；<b>1.2.3.4:8096/emby</b> → IP:端口+路径，端口参与匹配</li>
+      </ul>
+      <textarea id="whitelist" class="tarea" placeholder="example.com&#10;*.cdn.example.com&#10;example.com/emby&#10;1.2.3.4:8096/emby"></textarea>
+    </div>
+    <div class="fi"><label class="fl">IP 黑名单</label><div class="hint" style="margin-bottom:8px">每行一个，支持单个 IP 或 CIDR 网段（如 1.2.3.0/24）</div><textarea id="banList" class="tarea" placeholder="1.1.1.1"></textarea></div>
+    <div class="fi"><label class="fl">后台访问来源</label><div class="hint" style="margin-bottom:8px">留空 = 不限制。填写后只有列表内的 IP / 网段能打开管理后台（不影响代理转发）。保存时会校验你当前的 IP 是否在列表内，防止把自己锁在门外。</div><textarea id="adminAllow" class="tarea" style="min-height:70px" placeholder="192.168.1.0/24&#10;203.0.113.8"></textarea></div>
     <div class="acts"><button class="btn b" id="saveAll" style="width:100%">保存设置</button></div>
   </div>
 </div>
@@ -11005,7 +11710,7 @@ html[data-theme="dark"] .bk-ic-c{color:#fbbf24}
 <div class="set-pane" id="pane-rule" style="display:none">
   <div class="g2">
     <div class="card" style="margin-bottom:0">
-      <div class="ch"><div><h2 class="ct">规则命中测试</h2><div class="cd">按当前配置跑一遍判定链，调白名单/UA 时不用拿播放器反复试</div></div></div>
+      <div class="ch"><div><h2 class="ct">规则命中测试</h2><div class="cd">按当前配置模拟一次完整判定，调白名单 / UA 时不用拿播放器反复试</div></div></div>
       <div class="fi"><label class="fl">访问域名 / Host</label><div class="hint" style="margin-bottom:8px">浏览器地址栏里的域名，对应「访问域名白名单」；留空则用当前后台访问域名</div><input id="rtAccessHost" class="inp m" placeholder="例如 emby.example.com:8520"></div>
       <div class="fi"><label class="fl">来源 IP</label><input id="rtIP" class="inp m" placeholder="留空则用当前浏览器出口 IP"></div>
       <div class="fi"><label class="fl">目标上游</label><input id="rtHost" class="inp m" placeholder="例如 emby.example.com:8096"></div>
@@ -11156,8 +11861,8 @@ function countryLabel(code){  if(!code) return '未知';
   return fallback[c] || code;
 }
 
-const pageTitles={overview:'概览',traffic:'流量请求',realtime:'实时监控',blocks:'拦截记录',audit:'操作记录',speedm:'测速管理',report:'数据上报',settings:'网关设置'};
-let blocksTimer=null, realtimeWS=null, reportTimer=null;
+const pageTitles={overview:'概览',traffic:'流量请求',realtime:'实时监控',routewatch:'分流收口',blocks:'拦截记录',audit:'操作记录',speedm:'测速管理',report:'数据上报',settings:'网关设置'};
+let blocksTimer=null, realtimeWS=null, reportTimer=null, routeWatchTimer=null;
 function clearRealtimeUI(){
   const ids=['rtConc','rtRps','rtRx','rtTx'];
   ids.forEach(id=>{const el=document.getElementById(id);if(el)el.textContent='-';});
@@ -11171,10 +11876,12 @@ function switchTab(id){
   if(window.innerWidth<=1024)closeSidebar();
   if(blocksTimer){clearInterval(blocksTimer);blocksTimer=null}
   if(reportTimer){clearInterval(reportTimer);reportTimer=null}
+  if(routeWatchTimer){clearInterval(routeWatchTimer);routeWatchTimer=null}
   if(realtimeWS){try{realtimeWS.close()}catch(e){} realtimeWS=null; clearRealtimeUI();}
   if(id==='overview')loadOverview();
   if(id==='traffic')loadTraffic();
   if(id==='realtime') connectRealtime();
+  if(id==='routewatch'){loadRouteWatch();routeWatchTimer=setInterval(()=>{if(!document.hidden)loadRouteWatch()},5000);}
   if(id==='speedm'){loadSpeedTokens();loadSpeedResults();}
   if(id==='settings')loadSpeedTokens();
   if(id==='report')loadReportPage();
@@ -11183,6 +11890,121 @@ function switchTab(id){
     loadBlocks();
     blocksTimer=setInterval(()=>{if(!document.hidden)loadBlocks()},5000);
   }
+}
+const RW_PAGE_SIZE=20;
+let rwPage=1;
+async function loadRouteWatch(){
+  try{
+    const r=await fetch('/admin/api/routewatch',{cache:'no-store'});
+    if(!r.ok)return;
+    const d=await r.json();
+    const rw=parseInt(d.rewritten||0,10), es=parseInt(d.escaped||0,10);
+    const stats=document.getElementById('rwStats');
+    if(stats){
+      const pill=(bg,fg,bd,label,val)=>'<span style="display:inline-flex;align-items:center;gap:7px;padding:5px 14px;border-radius:999px;font-size:13px;font-weight:500;background:'+bg+';color:'+fg+';border:1px solid '+bd+'">'+label+' <b style="font-size:15px;font-weight:700">'+val+'</b></span>';
+      stats.innerHTML=pill('rgba(52,199,89,.13)','#1d9a4c','rgba(52,199,89,.35)','已收口',rw)
+        +pill(es>0?'rgba(255,59,48,.12)':'rgba(142,142,147,.15)',es>0?'#d70015':'#636366',es>0?'rgba(255,59,48,.35)':'rgba(142,142,147,.35)','未收口',es)
+        +pill('rgba(0,122,255,.12)','#0062cc','rgba(0,122,255,.35)','重写开关',d.on?'已开启':'已关闭');
+    }
+    const meta=document.getElementById('rwMeta');
+    if(meta)meta.textContent='硬盘已保存 '+(d.records||0)+' 条 · 保留上限 '+(d.keep||0)+' 条（可在「网关设置 → 访问控制」修改）';
+    // 醒目结论
+    const vd=document.getElementById('rwVerdict');
+    const card=document.getElementById('rwVerdictCard');
+    if(vd){
+      if(!d.on){
+        vd.innerHTML='<div style="font-size:17px;font-weight:700;color:#d97706">⚠ 「绝对 URL 重写」未开启</div><div style="color:var(--t3);margin-top:8px;font-size:13px">分流地址不会被收口，请到「网关设置 → 访问控制」打开</div>';
+        if(card)card.style.borderColor='#d97706';
+      }else if(es>0){
+        vd.innerHTML='<div style="font-size:20px;font-weight:800;color:#ef4444">⚠ 检测到 '+es+' 处分流未收口</div><div style="color:var(--t3);margin-top:8px;font-size:13px">下面标红的主机可能直连了源站，检查白名单或重写开关</div>';
+        if(card)card.style.borderColor='#ef4444';
+      }else if(rw>0){
+        vd.innerHTML='<div style="font-size:20px;font-weight:800;color:#10b981">✓ 已检测到 '+rw+' 处分流，全部收口走网关</div><div style="color:var(--t3);margin-top:8px;font-size:13px">后端分流的地址都已改写成走反代路径</div>';
+        if(card)card.style.borderColor='#10b981';
+      }else{
+        vd.innerHTML='<div style="font-size:17px;font-weight:600;color:var(--t2)">暂无分流记录</div><div style="color:var(--t3);margin-top:8px;font-size:13px">播放一个视频后再刷新，这里会显示检测结果</div>';
+        if(card)card.style.borderColor='';
+      }
+    }
+    // 明细表
+    const tb=document.getElementById('rwTable');
+    if(tb){
+      tb.innerHTML='';
+      let evs=d.events||[];
+      if(!evs.length){
+        const tr=document.createElement('tr'); const td=document.createElement('td');
+        td.colSpan=6; td.style.cssText='text-align:center;color:var(--t3);padding:22px';
+        td.textContent='暂无记录，播放视频后自动采集'; tr.appendChild(td); tb.appendChild(tr);
+        const pg0=document.getElementById('rwPager'); if(pg0)pg0.innerHTML='';
+      }else{
+        const totalEvs=evs.length, pages=Math.max(1,Math.ceil(totalEvs/RW_PAGE_SIZE));
+        if(rwPage>pages)rwPage=pages;
+        if(rwPage<1)rwPage=1;
+        const start=(rwPage-1)*RW_PAGE_SIZE;
+        evs=evs.slice(start,start+RW_PAGE_SIZE);
+        // 容错解码：真实路径可能混有非法百分号序列（损坏字节），整体 decodeURIComponent
+        // 会一次性失败导致整条路径保持编码形态。先修复孤立 %，再尝试整体解码；
+        // 仍失败则按字节还原，用 UTF-8 宽松解码（非法字节替换为占位符），保证中文可读。
+        const dec=s=>{
+          s=s||'';
+          let t=s.replace(/%(?![0-9A-Fa-f]{2})/g,'%25');
+          try{return decodeURIComponent(t)}catch(err){}
+          const bytes=[];
+          for(let i=0;i<t.length;i++){
+            const c=t[i];
+            if(c==='%'&&/^[0-9A-Fa-f]{2}$/.test(t.substr(i+1,2))){bytes.push(parseInt(t.substr(i+1,2),16));i+=2;continue}
+            const enc=unescape(encodeURIComponent(c));
+            for(let j=0;j<enc.length;j++)bytes.push(enc.charCodeAt(j)&0xff);
+          }
+          try{return new TextDecoder('utf-8').decode(new Uint8Array(bytes))}catch(err){return s}
+        };
+        const srcName=s=>s==='body'?'响应内容':s==='location'?'跳转地址':(s||'');
+        // 时间：ISO 原文（2026-12-05T09:38:05+08:00）→ 12-05 09:38:05
+        const fmtT=t=>{const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2})/.exec(t||'');return m?(m[1]+'-'+m[2]+'-'+m[3]+' '+m[4]):(t||'')};
+        evs.forEach(e=>{
+          const ok=e.kind==='rewritten';
+          const col=ok?'#10b981':'#ef4444';
+          const tr=document.createElement('tr');
+          const pathDec=dec(e.path||'');
+          const timeShort=fmtT(e.time);
+          // 来源 IP 列：国旗 + IP，第二行小字显示国家/地区；悬浮看完整信息
+          let ipHTML='<span style="color:var(--t3)">-</span>', ipTip='';
+          if(e.ip){
+            const nm=e.country?countryLabel(e.country):'未知地区';
+            const cc=(e.country||'').toLowerCase();
+            // 国旗 + IP 同行；地区名不再占用第二行（悬浮提示里保留完整信息）
+            ipHTML='<span style="display:inline-flex;align-items:center;gap:8px;white-space:nowrap">'
+              +(cc?'<img class="flg" style="width:18px;height:13px" src="/admin/api/flag/'+cc+'" onerror="this.style.display=\'none\'">':'')
+              +'<span class="ip-link" data-ip="'+esc(e.ip)+'" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600" title="点击查看该 IP 详情">'+esc(e.ip)+'</span></span>';
+            ipTip='IP：'+e.ip+' · 来源：'+nm;
+          }
+          const cells=[
+            {v:timeShort,css:'white-space:nowrap;color:var(--t2)'},
+            {v:ok?'已收口':'未收口',tip:ok?'地址已改写成走网关':'地址指向外部，没有走网关',css:'color:'+col+';font-weight:600;white-space:nowrap'},
+            {v:srcName(e.source),tip:srcName(e.source),css:'white-space:nowrap;color:var(--t2)'},
+            {v:e.host||'',tip:e.host||'',css:'color:'+col+';font-weight:600;white-space:nowrap'},
+            {h:ipHTML,tip:ipTip,css:'white-space:nowrap;color:var(--t2)'},
+            {v:pathDec,tip:pathDec,css:'max-width:360px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t2)'}
+          ];
+          cells.forEach(c=>{const td=document.createElement('td');td.style.cssText=c.css;if(c.h!==undefined){td.innerHTML=c.h}else{td.textContent=c.v}if(c.tip)td.setAttribute('data-tip',c.tip);tr.appendChild(td)});
+          tb.appendChild(tr);
+        });
+        tb.querySelectorAll('.ip-link').forEach(el=>el.addEventListener('click',ev=>{ev.stopPropagation();showIPDetail(el.dataset.ip)}));
+        const pg=document.getElementById('rwPager');
+        if(pg){
+          if(pages<=1){pg.innerHTML=''}
+          else{
+            pg.innerHTML='<div class="pager" style="margin-top:14px"><button type="button" data-act="prev"'+(rwPage<=1?' disabled':'')+'>上一页</button><span class="pg-info">第 '+rwPage+' / '+pages+' 页 · 共 '+totalEvs+' 条</span><button type="button" data-act="next"'+(rwPage>=pages?' disabled':'')+'>下一页</button></div>';
+            pg.querySelectorAll('button').forEach(btn=>btn.addEventListener('click',()=>{
+              if(btn.dataset.act==='prev'&&rwPage>1)rwPage--;
+              else if(btn.dataset.act==='next'&&rwPage<pages)rwPage++;
+              loadRouteWatch();
+            }));
+          }
+        }
+      }
+    }
+  }catch(e){}
 }
 function connectRealtime(){
   clearRealtimeUI();
@@ -11206,9 +12028,9 @@ function connectRealtime(){
       const tb=document.getElementById('rtTable');
       if(!evs.length) return;
       const html=evs.map(e=>`<tr>
-        <td data-label="时间"><span class="cell-v muted mono">${esc(e.time)}</span></td>
+        <td data-label="时间"><span class="cell-v muted mono">${esc(fmtBeijing(e.time))}</span></td>
         <td data-label="IP"><span class="cell-v mono ip-link" data-ip="${esc(e.ip)}" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600">${esc(e.ip)}</span></td>
-        <td data-label="地区"><span class="cell-v">${esc(countryLabel(e.country||'??'))}</span></td>
+        <td data-label="地区"><span class="cell-v"><img class="flg" src="/admin/api/flag/${(e.country||'??').toLowerCase()}" onerror="this.style.display='none'" alt="">${esc(countryLabel(e.country||'??'))}</span></td>
         <td data-label="客户端"><span class="cell-v" title="${esc(e.ua_raw||'')}" style="font-weight:600">${esc(e.ua||'—')}</span></td>
         <td data-label="上游"><span class="cell-v mono">${esc(e.host)}</span></td>
         <td data-label="路径"><span class="cell-v mono" style="font-size:12px;word-break:break-all">${esc(e.path)}</span></td>
@@ -11254,6 +12076,8 @@ async function loadConfig(){
     if(!r.ok)throw new Error('HTTP '+r.status);
     const c=await r.json();applyPort(c.effective_port);
     document.getElementById('chinaOnly').checked=!!c.china_only;
+    const rw=document.getElementById('rewriteURLOn');if(rw)rw.checked=!!c.rewrite_url_on;
+    const rk=document.getElementById('routeKeep');if(rk)rk.value=(c.route_keep||0);
     const hg=document.getElementById('hostGuardOn');if(hg)hg.checked=!!c.host_guard_on;
     const hp=document.getElementById('honeypotOn');if(hp)hp.checked=!!c.honeypot_on;
     const sg=document.getElementById('scanGuardOn');if(sg)sg.checked=!!c.scan_guard_on;
@@ -11622,7 +12446,7 @@ function renderOvBlocks(items){
   if(!items.length){box.innerHTML='<div class="emp"><b>暂无记录</b><span style="display:block;margin-top:4px;font-size:12.5px;color:var(--t3)">近期没有拦截事件</span></div>';return}
   box.innerHTML=items.slice(0,5).map(b=>`<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;padding:10px 0;border-bottom:1px solid #f1f5f9;font-size:13px">
     <div style="min-width:0;flex:1"><span style="font-family:var(--mono);color:#3b82f6;font-weight:600;word-break:break-all">${esc(b.ip)}</span><br><span class="pill ${reasonClass(b.reason)}" style="margin-top:4px;display:inline-block">${esc(reasonLabel(b.reason))}</span></div>
-    <div style="color:#94a3b8;font-size:12px;flex-shrink:0">${fmtBeijing(b.time,'time')}</div>
+    <div style="color:#94a3b8;font-size:12px;flex-shrink:0">${fmtBeijing(b.time,'full')}</div>
   </div>`).join('');
 }
 
@@ -12209,6 +13033,8 @@ function collect(){
   const lines=id=>((document.getElementById(id)?.value||'').split('\n')).map(x=>x.trim()).filter(Boolean);
   return{port:isNaN(raw)?0:raw,
     china_only:!!document.getElementById('chinaOnly')?.checked,
+    rewrite_url_on:!!document.getElementById('rewriteURLOn')?.checked,
+    route_keep:(()=>{const n=parseInt(document.getElementById('routeKeep')?.value,10);return isNaN(n)?0:Math.max(0,Math.min(20000,n))})(),
     host_guard_on:!!document.getElementById('hostGuardOn')?.checked,
     honeypot_on:!!document.getElementById('honeypotOn')?.checked,
     scan_guard_on:!!document.getElementById('scanGuardOn')?.checked,
@@ -12653,6 +13479,19 @@ document.getElementById('auditAction')?.addEventListener('change',()=>{audState.
 document.getElementById('auditPrev')?.addEventListener('click',()=>{if(audState.page>1){audState.page--;loadAudit()}});
 document.getElementById('auditNext')?.addEventListener('click',()=>{audState.page++;loadAudit()});
 
+
+/* ============ 说明直接显示（小字浅色区分层级）；
+   仅「允许访问的域名」编辑区保留按需展开 ============ */
+(function initHelpFold(){
+  if(document.body.dataset.helpFold)return;document.body.dataset.helpFold='1';
+  const hfi=document.getElementById('hostFields');
+  const hbtn=document.getElementById('hostEditBtn');
+  const hmore=document.getElementById('hostMore');
+  if(hfi&&hbtn&&hmore){
+    hbtn.addEventListener('click',()=>{const on=hmore.classList.toggle('open');hbtn.textContent=on?'收起列表':'编辑列表';});
+  }
+})();
+
 document.getElementById('themeBtn')?.addEventListener('click',()=>{
   const next=currentTheme()==='dark'?'light':'dark';
   document.documentElement.setAttribute('data-theme',next);
@@ -12915,6 +13754,29 @@ loadConfig();
     if(typeof Chart!=='undefined'||n>200){ clearInterval(t); loadOverview(); }
   },50);
 })();
+/* 全局悬浮提示：鼠标移到带 data-tip 的元素上，浮动显示完整内容 */
+(function(){
+  const tip=document.createElement('div');tip.className='gtip';document.body.appendChild(tip);
+  let cur=null;
+  document.addEventListener('mouseover',e=>{
+    const t=e.target.closest&&e.target.closest('[data-tip]');
+    if(!t||t===cur)return;
+    cur=t;tip.textContent=t.getAttribute('data-tip');tip.style.display='block';
+    tip.style.left='0px';tip.style.top='0px';
+    const r=t.getBoundingClientRect();let x=r.left,y=r.bottom+8;
+    const tw=tip.offsetWidth,th=tip.offsetHeight;
+    if(x+tw>innerWidth-12)x=Math.max(12,innerWidth-tw-12);
+    if(y+th>innerHeight-12)y=Math.max(12,r.top-th-8);
+    tip.style.left=x+'px';tip.style.top=y+'px';
+  });
+  document.addEventListener('mouseout',e=>{const t=e.target.closest&&e.target.closest('[data-tip]');if(t){cur=null;tip.style.display='none'}});
+  document.addEventListener('scroll',()=>{cur=null;tip.style.display='none'},true);
+})();
+document.getElementById('rwRefresh')?.addEventListener('click',loadRouteWatch);
+document.getElementById('rwClear')?.addEventListener('click',async()=>{
+  if(!confirm('确定清空所有分流记录？此操作不可撤销。'))return;
+  rwPage=1;try{const r=await fetch('/admin/api/routewatch/clear');if(r.ok){loadRouteWatch()}}catch(e){}
+});
 let ovTimer=setInterval(()=>{if(!document.hidden && document.getElementById('overview')?.classList.contains('on'))loadOverview()},20000);
 window.addEventListener('beforeunload',()=>clearInterval(ovTimer));
 let lastHiddenAt=0;
@@ -12923,6 +13785,7 @@ function refreshCurrentTab(){
   const on=id=>document.getElementById(id)?.classList.contains('on');
   if(on('overview')) loadOverview();
   if(on('traffic')) loadTraffic();
+  if(on('routewatch')) loadRouteWatch();
   if(on('blocks')) loadBlocks();
   if(on('audit')) loadAudit();
   if(on('speedm')||on('settings')) loadSpeedTokens();
