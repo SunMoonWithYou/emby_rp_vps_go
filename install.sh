@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.2.0"
+APP_VERSION="5.3.0"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -275,7 +275,7 @@ write_go_source() {
   cat > "$dir/main.go" <<'GO_SOURCE'
 package main
 
-// emby-proxy v4.4.1
+// emby-proxy v5.3.0
 //
 // 路径反代：把 /https://upstream/... 形式的请求转发到上游 Emby/Jellyfin。
 //
@@ -2692,6 +2692,8 @@ func pushLiveEvent(ip, country, host, path, ua string) {
 	}
 	now := time.Now()
 	sec := now.Unix()
+	liveMu.Lock()
+	// RPS 计数在锁内更新：Load+Store 组合并发下会互相覆盖，锁内串行保证准确
 	if rpsLast.Load() != sec {
 		rpsLast.Store(sec)
 		rpsCount.Store(1)
@@ -2712,7 +2714,6 @@ func pushLiveEvent(ip, country, host, path, ua string) {
 		UARaw:   raw,
 		Seq:     liveSeq.Add(1),
 	}
-	liveMu.Lock()
 	if len(liveBuf) < liveCap {
 		liveBuf = append(liveBuf, ev)
 	} else {
@@ -5421,40 +5422,62 @@ func detectSelfPublicIP() {
 	}()
 }
 
+// geoPending 防止对同一 IP 并发重复发起后台查询。
+var geoPending sync.Map // ip -> struct{}
+
+// provinceOf 返回 IP 所属省份（仅 CN IP）。
+// 快速路径：geoMap 命中直接返回；未命中立刻返回空（统计记「未知」），
+// 由后台协程异步查询并补记计数。绝不在统计锁内发起网络请求——
+// 外部查询最长可阻塞 ~12s，会把统计写入与所有面板接口一起卡住。
 func provinceOf(ipStr string) string {
 	ipStr = strings.TrimSpace(ipStr)
 	if ipStr == "" || countryOf(ipStr) != "CN" {
 		return ""
 	}
+	now := time.Now().Unix()
 	geoMu.RLock()
 	e, ok := geoMap[ipStr]
 	geoMu.RUnlock()
-	if ok && e.Region != "" && time.Now().Unix()-e.At < 30*86400 {
-		return normalizeProvince(e.Region)
-	}
-	v, err, _ := geoGroup.Do(ipStr, func() (interface{}, error) {
-		geoMu.RLock()
-		cached, ok := geoMap[ipStr]
-		geoMu.RUnlock()
-		if ok && cached.Region != "" && time.Now().Unix()-cached.At < 30*86400 {
-			return cached, nil
+	if ok {
+		// 失败冷却：1 小时内写过空条目（Region/Code 均空）就不重复查询，
+		// 避免对不可达的归属地 API 反复发起请求风暴。
+		if e.Region == "" && e.Code == "" {
+			if now-e.At < 3600 {
+				return ""
+			}
+		} else if e.Region != "" && now-e.At < 30*86400 {
+			return normalizeProvince(e.Region)
 		}
+	}
+	if _, loaded := geoPending.LoadOrStore(ipStr, struct{}{}); loaded {
+		return ""
+	}
+	go func() {
+		defer geoPending.Delete(ipStr)
 		ge, err := geoFetch(ipStr)
-		if err == nil {
-			geoMu.Lock()
+		geoMu.Lock()
+		if err != nil {
+			// 查询失败：写一条空条目作为 1 小时冷却标记
+			geoMap[ipStr] = geoEntry{At: time.Now().Unix()}
+		} else {
 			geoMap[ipStr] = ge
-			geoMu.Unlock()
 		}
-		return ge, err
-	})
-	if err != nil {
-		return "未知"
-	}
-	ge, _ := v.(geoEntry)
-	if ge.Region == "" {
-		return "未知"
-	}
-	return normalizeProvince(ge.Region)
+		geoMu.Unlock()
+		if err != nil || ge.Region == "" {
+			return
+		}
+		prov := normalizeProvince(ge.Region)
+		if prov == "" {
+			prov = "未知"
+		}
+		// 后台补记：查询成功后把本次错过的省份计数补回到当日统计
+		statsMu.Lock()
+		if d := stats.Daily[beijingDate(nowBeijing())]; d != nil {
+			d.Provinces[prov]++
+		}
+		statsMu.Unlock()
+	}()
+	return ""
 }
 
 // 规范化 rovince。
@@ -7368,7 +7391,7 @@ func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
 				gwScheme = "https"
 			}
 			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), gatewayOriginCtxKey{}, gwScheme+"://"+gwHost))
-			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), clientIPCtxKey{}, getClientIP(pr.In)))
+			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), clientIPCtxKey{}, outIP))
 		},
 		ModifyResponse: func(resp *http.Response) error {
 			// 对 PlaybackInfo / Progress 等响应做绝对 URL 重写，收口到代理路径
@@ -7466,7 +7489,7 @@ func pwaManifestJSON() []byte {
 	m := map[string]any{
 		"name":             "Emby Proxy 管理后台",
 		"short_name":       "Emby Proxy",
-		"description":      "Emby 路径反代 v4.4.1 管理控制台",
+		"description":      "Emby 路径反代 v5.3.0 管理控制台",
 		"start_url":        "/admin/splash",
 		"scope":            "/admin/",
 		"display":          "standalone",
@@ -7665,7 +7688,7 @@ func diskUsage(path string) (diskSpace, error) {
 	}, nil
 }
 
-const appVersionStr = "4.4.1"
+const appVersionStr = "5.3.0"
 
 func activeSessionCount() int {
 	now := time.Now()
@@ -11878,6 +11901,7 @@ function switchTab(id){
   if(reportTimer){clearInterval(reportTimer);reportTimer=null}
   if(routeWatchTimer){clearInterval(routeWatchTimer);routeWatchTimer=null}
   if(realtimeWS){try{realtimeWS.close()}catch(e){} realtimeWS=null; clearRealtimeUI();}
+  if(rtRetryTimer){clearTimeout(rtRetryTimer);rtRetryTimer=null;rtRetry=0}
   if(id==='overview')loadOverview();
   if(id==='traffic')loadTraffic();
   if(id==='realtime') connectRealtime();
@@ -12006,16 +12030,28 @@ async function loadRouteWatch(){
     }
   }catch(e){}
 }
+let rtRetry=0, rtRetryTimer=null;
+function scheduleRtReconnect(){
+  if(rtRetryTimer)clearTimeout(rtRetryTimer);
+  const delay=Math.min(30000,2000*Math.pow(2,rtRetry++));
+  rtRetryTimer=setTimeout(()=>{
+    rtRetryTimer=null;
+    // 仅在停留在实时监控页且页面可见时重连；切走或后台标签页不消耗资源
+    if(document.visibilityState==='visible'&&document.getElementById('realtime')?.classList.contains('on'))connectRealtime();
+    else rtRetry=0;
+  },delay);
+}
 function connectRealtime(){
   clearRealtimeUI();
+  if(rtRetryTimer){clearTimeout(rtRetryTimer);rtRetryTimer=null}
   const proto = location.protocol==='https:' ? 'wss:' : 'ws:';
   const url = proto+'//'+location.host+'/admin/api/realtime/ws';
   const st=document.getElementById('rtStatus');
   if(st) st.textContent='连接中…';
   const ws = new WebSocket(url);
   realtimeWS = ws;
-  ws.onopen=()=>{ if(st) st.textContent='已连接 · 仅本页收集'; };
-  ws.onclose=()=>{ if(document.getElementById('realtime')?.classList.contains('on')) clearRealtimeUI(); };
+  ws.onopen=()=>{ rtRetry=0; if(st) st.textContent='已连接 · 仅本页收集'; };
+  ws.onclose=()=>{ if(document.getElementById('realtime')?.classList.contains('on')){ clearRealtimeUI(); scheduleRtReconnect(); } };
   ws.onerror=()=>{ if(st) st.textContent='连接失败'; };
   ws.onmessage=(ev)=>{
     try{
@@ -13867,7 +13903,7 @@ StartLimitIntervalSec=60
 StartLimitBurst=5
 [Service]
 Type=simple
-# GOGC=100 保持默认 GC 节奏；GOMEMLIMIT 设软内存上限 256MiB，
+# GOGC=100 保持默认 GC 节奏；GOMEMLIMIT 设软内存上限 512MiB，
 # 超出后 GC 加速回收，避免堆无节制增长挤占小内存 VPS
 Environment=GOGC=100
 Environment=GOMEMLIMIT=512MiB
