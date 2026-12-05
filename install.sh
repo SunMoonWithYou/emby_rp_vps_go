@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.3.0"
+APP_VERSION="5.4.1"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -275,7 +275,7 @@ write_go_source() {
   cat > "$dir/main.go" <<'GO_SOURCE'
 package main
 
-// emby-proxy v5.3.0
+// emby-proxy v5.4.1
 //
 // 路径反代：把 /https://upstream/... 形式的请求转发到上游 Emby/Jellyfin。
 //
@@ -1096,6 +1096,9 @@ type Config struct {
 	HostGuardOn  bool     `json:"host_guard_on"` // 总开关，默认 false 以兼容旧配置
 	AllowedHosts []string `json:"allowed_hosts"` // 允许访问的域名；留空则只禁 IP/localhost 直连
 	RewriteURLOn bool     `json:"rewrite_url_on"` // 绝对 URL 重写开关，默认关
+	// 直连豁免名单：命中这些域名（根域后缀匹配）的分流地址不做收口改写，
+	// 客户端直连原站，节省服务器流量。留空使用内置默认名单（TMDB/Trakt/IMDB 等资料站）。
+	DirectList []string `json:"direct_list"`
 	RouteKeep    int      `json:"route_keep"`     // 分流记录保留条数，0=默认2000；落盘保存，重启不丢
 	ReportURL    string   `json:"report_url"`
 	ReportToken  string   `json:"report_token"`
@@ -1175,6 +1178,7 @@ func currentCfg() *Config {
 type compiledACL struct {
 	exactBan   map[string]struct{}
 	cidrs      []*net.IPNet
+	directHosts []string // 直连豁免名单（已转小写的根域，后缀匹配）
 	uaNeedles       []string         // 已转小写的 UA 白名单关键字
 	uaKeywords      []string         // 原始白名单关键字（展示用）
 	uaBlockNeedles  []string         // 已转小写的 UA 黑名单关键字
@@ -1186,6 +1190,70 @@ type compiledACL struct {
 }
 
 var aclPtr atomic.Pointer[compiledACL]
+
+// builtinDirectHosts 直连豁免内置默认名单：Emby 后端常见的外部资料站/图片源。
+// 这些站点纯静态/API 资源，走反代只会白白消耗服务器流量，默认不收口、客户端直连。
+// 用户在「网关设置 → 上游与 IP 名单 → 直连豁免名单」自定义后完全覆盖此默认值。
+var builtinDirectHosts = []string{
+	"themoviedb.org",       // TMDB：api./www. 等子域
+	"tmdb.org",             // TMDB 图片：image.tmdb.org
+	"thetvdb.com",          // TheTVDB 剧集资料
+	"trakt.tv",             // Trakt 观影同步
+	"imdb.com",             // IMDb 资料页
+	"media-amazon.com",     // IMDb 图片 CDN（m.media-amazon.com 等）
+	"fanart.tv",            // 海报/同人图
+	"omdbapi.com",          // OMDb 资料 API
+	"opensubtitles.org",    // OpenSubtitles 字幕
+	"gravatar.com",         // 用户头像
+	"cloudflare.com",       // Cloudflare（www.cloudflare.com / challenges.cloudflare.com 等，Emby 网页引用）
+	"github.com",           // 插件/资源仓库
+	"githubusercontent.com", // GitHub 静态资源
+	"emby.media",           // Emby 官方（注册/插件源）
+}
+
+// effectiveDirectList 返回当前生效的直连豁免名单：用户自定义非空则覆盖默认。
+func effectiveDirectList(c *Config) []string {
+	if c == nil {
+		return builtinDirectHosts
+	}
+	out := make([]string, 0, len(c.DirectList))
+	for _, d := range c.DirectList {
+		d = strings.ToLower(strings.TrimSpace(d))
+		if i := strings.IndexAny(d, "#;"); i >= 0 {
+			d = strings.TrimSpace(d[:i])
+		}
+		d = strings.TrimPrefix(d, "*.")
+		if d == "" {
+			continue
+		}
+		out = append(out, d)
+	}
+	if len(out) == 0 {
+		return builtinDirectHosts
+	}
+	return out
+}
+
+// matchDirectHost 判断目标主机是否命中直连豁免名单（根域后缀匹配，
+// 与访问域名守卫的通配语义一致：a.themoviedb.org 命中 themoviedb.org）。
+func matchDirectHost(a *compiledACL, host string) bool {
+	if a == nil || len(a.directHosts) == 0 {
+		return false
+	}
+	host = strings.ToLower(strings.TrimSpace(host))
+	if i := strings.LastIndex(host, ":"); i >= 0 && strings.LastIndex(host, "]") < i {
+		host = host[:i] // 去端口（IPv6 用 ] 保护）
+	}
+	if host == "" {
+		return false
+	}
+	for _, d := range a.directHosts {
+		if host == d || strings.HasSuffix(host, "."+d) {
+			return true
+		}
+	}
+	return false
+}
 
 // rebuildACL 把配置编译成运行时 ACL（黑名单网段、UA 关键字等）并原子替换。
 // 配置保存后调用，热更新无需重启。
@@ -1229,6 +1297,7 @@ func rebuildACL(c *Config) {
 			a.whitelist = append(a.whitelist, e)
 		}
 	}
+	a.directHosts = effectiveDirectList(c)
 	// 按前缀分组，同一前缀的多个目标放在一起，匹配时随机选
 	grouped := map[string]*prefixRoute{}
 	var order []string
@@ -1356,13 +1425,13 @@ var uaClassCacheSize atomic.Int32
 
 func uaClassOfEx(ua string) string {
 	if ua == "" {
-		return "未知"
+		return "空 UA"
 	}
 	if v, ok := uaClassCache.Load(ua); ok {
 		return v.(string)
 	}
 	cls := uaClassOf(ua)
-	if cls == "其他" || cls == "未知" {
+	if cls == "其他" || cls == "未知" || cls == "空 UA" {
 		if k := uaWhitelistKeyword(ua); k != "" {
 			cls = k
 		}
@@ -2470,8 +2539,8 @@ func recordRouteWatch(kind, source, host, path, ip string) {
 }
 
 // loadRouteWatch 从硬盘读取分流记录：返回最近的 limit 条（最新在前）、
-// 已收口/未收口计数，以及总数。读取前先把待写缓冲刷盘，保证数据新鲜。
-func readRouteWatchFromDisk(limit int) (events []routeWatchEvent, rewritten, escaped, total int64) {
+// 已收口/未收口/直连豁免计数，以及总数。读取前先把待写缓冲刷盘，保证数据新鲜。
+func readRouteWatchFromDisk(limit int) (events []routeWatchEvent, rewritten, escaped, direct, total int64) {
 	events = []routeWatchEvent{}
 	if db == nil {
 		return
@@ -2489,6 +2558,8 @@ func readRouteWatchFromDisk(limit int) (events []routeWatchEvent, rewritten, esc
 			rewritten++
 		} else if ev.Kind == "escaped" {
 			escaped++
+		} else if ev.Kind == "direct" {
+			direct++
 		}
 		if len(events) < limit {
 			events = append(events, ev)
@@ -4884,7 +4955,9 @@ func pruneStatsLocked() {
 	pruneTopN(stats.IPBytes, 1000)
 	pruneTopN(stats.IPUpBytes, 1000)
 	pruneTopN(stats.IPDownBytes, 1000)
-	cutoff := time.Now().AddDate(-1, 0, 0).Format("2006-01-02")
+	// 用北京时间生成 cutoff：stats.Daily 的日期 key 统一按北京时间分桶，
+	// 与服务器本地时区无关，避免边界日期偏差一天
+	cutoff := nowBeijing().AddDate(-1, 0, 0).Format("2006-01-02")
 	for k := range stats.Daily {
 		if k < cutoff {
 			delete(stats.Daily, k)
@@ -7224,6 +7297,11 @@ func rewriteAbsoluteURLsWithSource(body []byte, proxyScheme, proxyHost, source, 
 		if strings.HasPrefix(raw, proxyPrefix) {
 			return m
 		}
+		// 直连豁免名单：资料站等有意不收口，客户端直连原站省服务器流量
+		if u, err := url.Parse(raw); err == nil && matchDirectHost(currentACL(), u.Host) {
+			recordRouteWatch("direct", source, u.Host, u.EscapedPath(), rwIP)
+			return m
+		}
 		out := makeGatewayURL(raw, proxyScheme, proxyHost)
 		if out == raw {
 			// 绝对地址但没被改写：若指向的是网关之外的主机，记为"未收口"。
@@ -7242,6 +7320,11 @@ func rewriteAbsoluteURLsWithSource(body []byte, proxyScheme, proxyHost, source, 
 	body = protoRelURLRE.ReplaceAllFunc(body, func(m []byte) []byte {
 		lead := m[0]                    // 保留前置字符，避免破坏原文
 		raw := "https:" + string(m[1:]) // m[1:] 以 // 开头，按 https 补全
+		// 直连豁免名单：有意不收口
+		if u, err := url.Parse(raw); err == nil && matchDirectHost(currentACL(), u.Host) {
+			recordRouteWatch("direct", source, u.Host, u.EscapedPath(), rwIP)
+			return m
+		}
 		out := makeGatewayURL(raw, proxyScheme, proxyHost)
 		if out == raw {
 			return m
@@ -7414,13 +7497,18 @@ func buildProxy(tr *switchTransport) *httputil.ReverseProxy {
 				if gwOrigin != "" {
 					if i := strings.Index(gwOrigin, "://"); i > 0 {
 						if lu, err := url.Parse(loc); err == nil && lu.Host != "" {
-							out := makeGatewayURL(loc, gwOrigin[:i], gwOrigin[i+3:])
-							if out != loc {
-								resp.Header.Set("Location", out)
-								recordRouteWatch("rewritten", "location", lu.Host, lu.EscapedPath(), locIP)
-							} else if !strings.EqualFold(lu.Host, gwOrigin[i+3:]) && !strings.HasSuffix(lu.Host, "."+gwOrigin[i+3:]) {
-								// 绝对跳转目标既不是网关自身、又没被改写 => 客户端会直连，记漏走
-								recordRouteWatch("escaped", "location", lu.Host, lu.EscapedPath(), locIP)
+							// 直连豁免名单：跳转目标有意放直连，原样保留并记录
+							if matchDirectHost(currentACL(), lu.Host) {
+								recordRouteWatch("direct", "location", lu.Host, lu.EscapedPath(), locIP)
+							} else {
+								out := makeGatewayURL(loc, gwOrigin[:i], gwOrigin[i+3:])
+								if out != loc {
+									resp.Header.Set("Location", out)
+									recordRouteWatch("rewritten", "location", lu.Host, lu.EscapedPath(), locIP)
+								} else if !strings.EqualFold(lu.Host, gwOrigin[i+3:]) && !strings.HasSuffix(lu.Host, "."+gwOrigin[i+3:]) {
+									// 绝对跳转目标既不是网关自身、又没被改写 => 客户端会直连，记漏走
+									recordRouteWatch("escaped", "location", lu.Host, lu.EscapedPath(), locIP)
+								}
 							}
 						}
 					}
@@ -7489,7 +7577,7 @@ func pwaManifestJSON() []byte {
 	m := map[string]any{
 		"name":             "Emby Proxy 管理后台",
 		"short_name":       "Emby Proxy",
-		"description":      "Emby 路径反代 v5.3.0 管理控制台",
+		"description":      "Emby 路径反代 v5.4.1 管理控制台",
 		"start_url":        "/admin/splash",
 		"scope":            "/admin/",
 		"display":          "standalone",
@@ -7688,7 +7776,7 @@ func diskUsage(path string) (diskSpace, error) {
 	}, nil
 }
 
-const appVersionStr = "5.3.0"
+const appVersionStr = "5.4.1"
 
 func activeSessionCount() int {
 	now := time.Now()
@@ -8100,14 +8188,14 @@ func adminHandler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 
 		v := currentStatsView()
-		all := v.blocks
+		all := v.blocks // diskLog 倒序读盘，all[0] 已是最新记录
 		// 全局原因分布：不受当前筛选影响，用于页面上按类型区分与计数
 		reasonCounts := make(map[string]int, 8)
 		for i := range all {
 			reasonCounts[all[i].Reason]++
 		}
 		matched := make([]BlockEvent, 0, len(all))
-		for i := len(all) - 1; i >= 0; i-- {
+		for i := range all {
 			ev := all[i]
 			if qIP != "" && ev.IP != qIP {
 				continue
@@ -8192,9 +8280,9 @@ func adminHandler() http.HandlerFunc {
 		w.Header().Set("Content-Type", "application/json")
 
 		v := currentStatsView()
-		all := v.audit
+		all := v.audit // diskLog 倒序读盘，all[0] 已是最新记录
 		items := make([]AuditEvent, 0, limit)
-		for i := len(all) - 1; i >= 0 && len(items) < limit; i-- {
+		for i := 0; i < len(all) && len(items) < limit; i++ {
 			if qAction != "" && all[i].Action != qAction {
 				continue
 			}
@@ -9229,7 +9317,7 @@ func titleCase(s string) string {
 func uaClassOf(ua string) string {
 	ua = strings.TrimSpace(ua)
 	if ua == "" {
-		return "未知"
+		return "空 UA"
 	}
 	l := strings.ToLower(ua)
 
@@ -9795,10 +9883,7 @@ func registerExtraRoutes(mux *http.ServeMux) {
 				strconv.FormatInt(ev.ReqBytes, 10), strconv.FormatInt(ev.RespBytes, 10),
 				strconv.FormatInt(ev.ReqBytes+ev.RespBytes, 10)})
 		}
-		for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
-			rows[i], rows[j] = rows[j], rows[i]
-		}
-
+		// v.blocks 已是最新在前（diskLog 倒序读盘），无需再反转
 		name := "blocked-" + beijingDate(nowBeijing()) + ".csv"
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", "attachment; filename=\""+name+"\"")
@@ -9819,7 +9904,7 @@ func registerExtraRoutes(mux *http.ServeMux) {
 		if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 2000 {
 			limit = n
 		}
-		events, rewritten, escaped, total := readRouteWatchFromDisk(limit)
+		events, rewritten, escaped, direct, total := readRouteWatchFromDisk(limit)
 		cfg := currentCfg()
 		keep := maxRouteWatchEvents
 		if cfg != nil && cfg.RouteKeep > 0 {
@@ -9829,7 +9914,8 @@ func registerExtraRoutes(mux *http.ServeMux) {
 			"on":        cfg != nil && cfg.RewriteURLOn,
 			"rewritten": rewritten,
 			"escaped":   escaped,
-			"total":     rewritten + escaped,
+			"direct":    direct,
+			"total":     rewritten + escaped + direct,
 			"records":   total,
 			"keep":      keep,
 			"events":    events,
@@ -10832,7 +10918,7 @@ tbody tr:hover td{background:#f8fafc}
 tbody tr:nth-child(even) td{background:#fcfdfe}
 tbody tr:hover td{background:#f1f5f9}
 .cell-v{display:inline}
-td[data-label="访问路径"] .cell-v{display:inline-block;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
+td[data-label="访问路径"] .cell-v,td[data-label="路径"] .cell-v,td[data-label="User-Agent"] .cell-v,td[data-label="访问域名"] .cell-v{display:inline-block;max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:bottom}
 .mo{position:fixed;inset:0;z-index:1000;display:none;background:rgba(15,23,42,.5);padding:20px;overflow-y:auto;backdrop-filter:blur(4px)}
 .mo.on{display:flex;align-items:center;justify-content:center;animation:moFadeIn .2s ease}
 @keyframes moFadeIn{from{opacity:0}to{opacity:1}}
@@ -10903,9 +10989,9 @@ td[data-label="访问路径"] .cell-v{display:inline-block;max-width:280px;overf
   td .cell-v{flex:1;min-width:0;text-align:right;word-break:break-word;overflow-wrap:anywhere;color:var(--t)}
   td .cell-v.mono{font-family:var(--mono);font-size:12.5px}
   td .cell-v.muted{color:var(--t3);font-size:12.5px}
-  td[data-label="访问路径"]{flex-direction:column;align-items:stretch;gap:6px}
-  td[data-label="访问路径"]::before{max-width:none}
-  td[data-label="访问路径"] .cell-v{text-align:left;white-space:normal;overflow:visible;max-width:none!important;font-family:var(--mono);font-size:12px;color:var(--t2);background:#f8fafc;border:1px solid var(--bd);border-radius:8px;padding:8px 10px}
+  td[data-label="访问路径"],td[data-label="路径"],td[data-label="User-Agent"],td[data-label="访问域名"]{flex-direction:column;align-items:stretch;gap:6px}
+  td[data-label="访问路径"]::before,td[data-label="路径"]::before,td[data-label="User-Agent"]::before,td[data-label="访问域名"]::before{max-width:none}
+  td[data-label="访问路径"] .cell-v,td[data-label="路径"] .cell-v,td[data-label="User-Agent"] .cell-v,td[data-label="访问域名"] .cell-v{text-align:left;white-space:normal;overflow:visible;max-width:none!important;font-family:var(--mono);font-size:12px;color:var(--t2);background:#f8fafc;border:1px solid var(--bd);border-radius:8px;padding:8px 10px}
   tr.emp-row, td[colspan]{display:block;border:0;padding:24px 12px;text-align:center}
   tr.emp-row::before, td[colspan]::before{display:none;content:none}
   
@@ -11293,7 +11379,7 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
 
 <!-- 请求全宽图 -->
 <div class="card">
-  <div class="ch"><div><h2 class="ct" id="ovReqTitle">请求趋势</h2><div class="cd" id="ovReqDesc">今日 00:00–23:00 各时段请求数（北京时间）</div></div></div>
+  <div class="ch"><div><h2 class="ct" id="ovReqTitle">请求趋势</h2><div class="cd" id="ovReqDesc">今日 00:00–23:00 各时段请求数</div></div></div>
   <div style="position:relative;height:220px"><canvas id="miniTrendChart"></canvas></div>
 </div>
 
@@ -11334,7 +11420,7 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
 </div>
 
 <div class="card">
-<div class="ch"><div><h2 class="ct" id="tfByteTitle">流量消耗趋势</h2><div class="cd" id="tfByteDesc">网卡收发累计（下行=接收 rx，上行=发送 tx；含本机其他流量）</div></div></div>
+<div class="ch"><div><h2 class="ct" id="tfByteTitle">流量消耗趋势</h2><div class="cd" id="tfByteDesc">网卡收发累计（含服务器上其它程序的流量）</div></div></div>
 <div style="position:relative;height:260px"><canvas id="byteChart"></canvas></div>
 </div>
 
@@ -11364,7 +11450,7 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
 </div>
 <div class="card">
 <div class="ch"><div><h2 class="ct">实时请求流</h2><div class="cd" id="rtStatus">进入页面才开始收集，退出即清空</div></div></div>
-<div class="table-wrap"><table><thead><tr><th>时间</th><th>IP</th><th>地区</th><th>客户端</th><th>上游主机</th><th>路径</th></tr></thead><tbody id="rtTable"></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>时间</th><th>IP</th><th>客户端</th><th>上游主机</th><th>路径</th></tr></thead><tbody id="rtTable"></tbody></table></div>
 </div>
 </section>
 
@@ -11410,7 +11496,7 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
   <button type="button" class="btn g s" id="blkExport">导出 CSV</button>
 </div>
 <div id="blkReasonStats" style="display:flex;flex-wrap:wrap;gap:8px;margin:-4px 0 14px"></div>
-<div class="table-wrap"><table><thead><tr><th>时间</th><th>IP 地址</th><th>国家/地区</th><th>访问域名</th><th>拦截原因</th><th>访问路径</th><th>User-Agent</th><th>消耗流量</th><th>操作</th></tr></thead><tbody id="blockTable"></tbody></table></div>
+<div class="table-wrap"><table><thead><tr><th>时间</th><th>IP</th><th>访问域名</th><th>拦截原因</th><th>访问路径</th><th>User-Agent</th><th>消耗流量</th><th>操作</th></tr></thead><tbody id="blockTable"></tbody></table></div>
   <div class="pgbar">
     <span id="blkPageInfo"></span>
     <div style="display:flex;gap:8px">
@@ -11679,6 +11765,14 @@ html[data-theme="dark"] .more-inner{background:rgba(120,120,128,.18)}
       </ul>
       <textarea id="whitelist" class="tarea" placeholder="example.com&#10;*.cdn.example.com&#10;example.com/emby&#10;1.2.3.4:8096/emby"></textarea>
     </div>
+    <div class="fi"><label class="fl">直连豁免名单（不反代的域名）</label>
+      <ul class="help-list" style="margin-bottom:10px">
+        <li>命中这些域名的分流地址<b>不做收口改写</b>，客户端直接访问原站，节省服务器流量；每行一条根域，自动覆盖全部子域</li>
+        <li><b>留空 = 使用内置默认名单</b>（TMDB、TheTVDB、Trakt、IMDb、fanart.tv、OpenSubtitles、GitHub 等资料站）</li>
+        <li>填写后完全以你的列表为准（不再合并默认名单）；分流记录页会显示「直连豁免」计数</li>
+      </ul>
+      <textarea id="directList" class="tarea" style="min-height:70px" placeholder="留空使用内置默认名单；自定义示例：&#10;themoviedb.org&#10;trakt.tv&#10;example-cdn.com"></textarea>
+    </div>
     <div class="fi"><label class="fl">IP 黑名单</label><div class="hint" style="margin-bottom:8px">每行一个，支持单个 IP 或 CIDR 网段（如 1.2.3.0/24）</div><textarea id="banList" class="tarea" placeholder="1.1.1.1"></textarea></div>
     <div class="fi"><label class="fl">后台访问来源</label><div class="hint" style="margin-bottom:8px">留空 = 不限制。填写后只有列表内的 IP / 网段能打开管理后台（不影响代理转发）。保存时会校验你当前的 IP 是否在列表内，防止把自己锁在门外。</div><textarea id="adminAllow" class="tarea" style="min-height:70px" placeholder="192.168.1.0/24&#10;203.0.113.8"></textarea></div>
     <div class="acts"><button class="btn b" id="saveAll" style="width:100%">保存设置</button></div>
@@ -11884,6 +11978,17 @@ function countryLabel(code){  if(!code) return '未知';
   return fallback[c] || code;
 }
 
+/* 统一 IP 列风格：国旗 + IP 同行，点击弹出 IP 详情；地区名只进悬浮提示。
+   没有国家数据时（如测速、审计）只显示 IP 链接，样式保持一致。 */
+function ipCell(ip, country){
+  if(!ip) return '<span class="cell-v" style="color:var(--t3)">—</span>';
+  const cc=(country||'').toLowerCase();
+  const flag=cc?'<img class="flg" style="width:18px;height:13px" src="/admin/api/flag/'+cc+'" onerror="this.style.display=\'none\'" alt="">':'';
+  const tip='IP：'+ip+(country?(' · 来源：'+countryLabel(country)):'')+' · 点击查看详情';
+  return '<span style="display:inline-flex;align-items:center;gap:8px;white-space:nowrap" title="'+esc(tip)+'">'+flag
+    +'<span class="ip-link" data-ip="'+esc(ip)+'" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600">'+esc(ip)+'</span></span>';
+}
+
 const pageTitles={overview:'概览',traffic:'流量请求',realtime:'实时监控',routewatch:'分流收口',blocks:'拦截记录',audit:'操作记录',speedm:'测速管理',report:'数据上报',settings:'网关设置'};
 let blocksTimer=null, realtimeWS=null, reportTimer=null, routeWatchTimer=null;
 function clearRealtimeUI(){
@@ -11922,12 +12027,13 @@ async function loadRouteWatch(){
     const r=await fetch('/admin/api/routewatch',{cache:'no-store'});
     if(!r.ok)return;
     const d=await r.json();
-    const rw=parseInt(d.rewritten||0,10), es=parseInt(d.escaped||0,10);
+    const rw=parseInt(d.rewritten||0,10), es=parseInt(d.escaped||0,10), dl=parseInt(d.direct||0,10);
     const stats=document.getElementById('rwStats');
     if(stats){
       const pill=(bg,fg,bd,label,val)=>'<span style="display:inline-flex;align-items:center;gap:7px;padding:5px 14px;border-radius:999px;font-size:13px;font-weight:500;background:'+bg+';color:'+fg+';border:1px solid '+bd+'">'+label+' <b style="font-size:15px;font-weight:700">'+val+'</b></span>';
       stats.innerHTML=pill('rgba(52,199,89,.13)','#1d9a4c','rgba(52,199,89,.35)','已收口',rw)
         +pill(es>0?'rgba(255,59,48,.12)':'rgba(142,142,147,.15)',es>0?'#d70015':'#636366',es>0?'rgba(255,59,48,.35)':'rgba(142,142,147,.35)','未收口',es)
+        +(dl>0?pill('rgba(0,122,255,.12)','#0062cc','rgba(0,122,255,.35)','直连豁免',dl):'')
         +pill('rgba(0,122,255,.12)','#0062cc','rgba(0,122,255,.35)','重写开关',d.on?'已开启':'已关闭');
     }
     const meta=document.getElementById('rwMeta');
@@ -11987,24 +12093,20 @@ async function loadRouteWatch(){
         const fmtT=t=>{const m=/^(\d{4})-(\d{2})-(\d{2})T(\d{2}:\d{2}:\d{2})/.exec(t||'');return m?(m[1]+'-'+m[2]+'-'+m[3]+' '+m[4]):(t||'')};
         evs.forEach(e=>{
           const ok=e.kind==='rewritten';
-          const col=ok?'#10b981':'#ef4444';
+          const dl0=e.kind==='direct';
+          const col=ok?'#10b981':(dl0?'#0062cc':'#ef4444');
           const tr=document.createElement('tr');
           const pathDec=dec(e.path||'');
           const timeShort=fmtT(e.time);
-          // 来源 IP 列：国旗 + IP，第二行小字显示国家/地区；悬浮看完整信息
+          // 来源 IP 列：统一风格（国旗 + IP 同行，点击弹详情）
           let ipHTML='<span style="color:var(--t3)">-</span>', ipTip='';
           if(e.ip){
-            const nm=e.country?countryLabel(e.country):'未知地区';
-            const cc=(e.country||'').toLowerCase();
-            // 国旗 + IP 同行；地区名不再占用第二行（悬浮提示里保留完整信息）
-            ipHTML='<span style="display:inline-flex;align-items:center;gap:8px;white-space:nowrap">'
-              +(cc?'<img class="flg" style="width:18px;height:13px" src="/admin/api/flag/'+cc+'" onerror="this.style.display=\'none\'">':'')
-              +'<span class="ip-link" data-ip="'+esc(e.ip)+'" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600" title="点击查看该 IP 详情">'+esc(e.ip)+'</span></span>';
-            ipTip='IP：'+e.ip+' · 来源：'+nm;
+            ipHTML=ipCell(e.ip,e.country);
+            ipTip='IP：'+e.ip+(e.country?(' · 来源：'+countryLabel(e.country)):'');
           }
           const cells=[
             {v:timeShort,css:'white-space:nowrap;color:var(--t2)'},
-            {v:ok?'已收口':'未收口',tip:ok?'地址已改写成走网关':'地址指向外部，没有走网关',css:'color:'+col+';font-weight:600;white-space:nowrap'},
+            {v:ok?'已收口':(dl0?'直连豁免':'未收口'),tip:ok?'地址已改写成走网关':(dl0?'命中直连豁免名单，客户端直接访问原站':'地址指向外部，没有走网关'),css:'color:'+col+';font-weight:600;white-space:nowrap'},
             {v:srcName(e.source),tip:srcName(e.source),css:'white-space:nowrap;color:var(--t2)'},
             {v:e.host||'',tip:e.host||'',css:'color:'+col+';font-weight:600;white-space:nowrap'},
             {h:ipHTML,tip:ipTip,css:'white-space:nowrap;color:var(--t2)'},
@@ -12065,11 +12167,10 @@ function connectRealtime(){
       if(!evs.length) return;
       const html=evs.map(e=>`<tr>
         <td data-label="时间"><span class="cell-v muted mono">${esc(fmtBeijing(e.time))}</span></td>
-        <td data-label="IP"><span class="cell-v mono ip-link" data-ip="${esc(e.ip)}" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600">${esc(e.ip)}</span></td>
-        <td data-label="地区"><span class="cell-v"><img class="flg" src="/admin/api/flag/${(e.country||'??').toLowerCase()}" onerror="this.style.display='none'" alt="">${esc(countryLabel(e.country||'??'))}</span></td>
-        <td data-label="客户端"><span class="cell-v" title="${esc(e.ua_raw||'')}" style="font-weight:600">${esc(e.ua||'—')}</span></td>
+        <td data-label="IP">${ipCell(e.ip,e.country)}</td>
+        <td data-label="客户端"><span class="cell-v" title="${esc(e.ua_raw||'该请求未提供 User-Agent')}" style="font-weight:600">${esc(e.ua||'—')}</span></td>
         <td data-label="上游"><span class="cell-v mono">${esc(e.host)}</span></td>
-        <td data-label="路径"><span class="cell-v mono" style="font-size:12px;word-break:break-all">${esc(e.path)}</span></td>
+        <td data-label="路径"><span class="cell-v mono" style="font-size:12px" title="${esc(e.path)}">${esc(e.path)}</span></td>
       </tr>`).join('');
       const empty=tb.querySelector('.emp-row');
       if(empty) tb.innerHTML='';
@@ -12241,6 +12342,7 @@ async function loadConfig(){
     document.getElementById('prAdd')?.addEventListener('click',()=>prAppend());
     setTimeout(()=>{ if(typeof prRenderList==='function') prRenderList(); }, 50);
     document.getElementById('whitelist').value=(c.whitelist||[]).join('\n');document.getElementById('banList').value=(c.ban_list||[]).join('\n');
+    if(document.getElementById('directList'))document.getElementById('directList').value=(c.direct_list||[]).join('\n');
     document.getElementById('allowedUAs').value=(c.allowed_uas||[]).join('\n');
     const bua=document.getElementById('blockedUAs');if(bua)bua.value=(c.blocked_uas||[]).join('\n');
     const ro=document.getElementById('reportOn');if(ro)ro.checked=!!c.report_on;
@@ -12311,7 +12413,7 @@ function updateOvStats() {
     spanDays = Math.min(400, Math.round((b-a)/86400000)+1);
   }
   const spanHint = single ? (dayName + ' 分时') : (spanDays ? ('共 ' + spanDays + ' 天') : '暂无数据');
-  document.getElementById('ovReqDesc').textContent = single ? (dayName + ' 00:00–23:00 各时段请求数（北京时间）') : ('区间内每日请求次数 · ' + spanHint);
+  document.getElementById('ovReqDesc').textContent = single ? (dayName + ' 00:00–23:00 各时段请求数') : ('区间内每日请求次数 · ' + spanHint);
   document.getElementById('ovByteDesc').textContent = single ? (dayName + ' 00:00–23:00 各时段整机端口流量（含其他进程，仅供参考）') : ('区间内每日整机端口流量（含其他进程） · ' + spanHint);
 }
 
@@ -12617,7 +12719,7 @@ function applyTrafficView(){
   document.getElementById('tfReqHint').textContent=granHint[v.gran]||('共 '+v.dayCount+' 天');
   document.getElementById('tfBytesHint').textContent=v.isToday?(dayName+'真实分时流量 · 上行+下行合计'):('日均 '+fmtBytes(Math.round(v.totalBytes/(v.dayCount||1)))+' · 上行+下行合计');
   const titleMap={hour:['请求量趋势（分时）','流量消耗趋势（分时）'],day:['请求量趋势','流量消耗趋势'],week:['请求量趋势（按周）','流量消耗趋势（按周）'],month:['请求量趋势（按月）','流量消耗趋势（按月）']};
-  const descMap={hour:[dayName+' 00:00–23:00 各时段请求数（北京时间）',dayName+' 00:00–23:00 各时段网卡流量（下行=接收 rx，上行=发送 tx）'],day:['筛选区间内每日请求次数（北京时间）','筛选区间内每日网卡流量（下行=接收 rx，上行=发送 tx）'],week:['区间超过 60 天，已按周汇总','区间超过 60 天，已按周汇总流量'],month:['区间超过 180 天，已按月汇总','区间超过 180 天，已按月汇总流量']};
+  const descMap={hour:[dayName+' 00:00–23:00 各时段请求数',dayName+' 00:00–23:00 各时段网卡流量'],day:['筛选区间内每日请求次数','筛选区间内每日网卡流量'],week:['区间超过 60 天，已按周汇总','区间超过 60 天，已按周汇总流量'],month:['区间超过 180 天，已按月汇总','区间超过 180 天，已按月汇总流量']};
   const tt=titleMap[v.gran]||titleMap.day, dd=descMap[v.gran]||descMap.day;
   document.getElementById('tfReqTitle').textContent=tt[0];
   document.getElementById('tfReqDesc').textContent=dd[0];
@@ -12848,7 +12950,7 @@ function renderUADist(map,rawMap){
   const rawHtml=raws.length?`
     <div class="ua-raw">
       <div class="ua-raw-h">原始 UA 采样 · 当前范围 Top ${raws.length}<span style="color:var(--t3);font-weight:400">（点击行收起）</span></div>
-      ${raws.map(([u,n])=>`<div class="ua-raw-i"><span class="ua-raw-n">${n.toLocaleString()}</span><span class="ua-raw-u" title="${esc(u)}">${esc(u)}</span></div>`).join('')}
+      ${raws.map(([u,n])=>`<div class="ua-raw-i"><span class="ua-raw-n">${n.toLocaleString()}</span><span class="ua-raw-u" title="${esc(u||'该请求未提供 User-Agent（空 UA）')}">${esc(u)||'<span style="color:var(--t3)">（空 UA）</span>'}</span></div>`).join('')}
     </div>`:'<div class="ua-raw"><div class="ua-raw-h">暂无原始 UA 采样（仅 v3.1.2 起的新数据）</div></div>';
   const pager=totalPages>1?`<div class="pager"><button type="button" data-act="prev" ${uaPage<=1?'disabled':''}>上一页</button><span class="pg-info">${uaPage} / ${totalPages}</span><button type="button" data-act="next" ${uaPage>=totalPages?'disabled':''}>下一页</button></div>`:'';
   box.innerHTML=rows.map(([name,n],i)=>{
@@ -12913,7 +13015,7 @@ function renderHourHeat(days){
     for(let h=0;h<24;h++)headCells.push(`<div class="hm-h">${String(h).padStart(2,'0')}</div>`);
     for(let h=0;h<24;h++){const k=String(h).padStart(2,'0');const v=hours[k]||0;cells.push(hmCell(v,max,`${d.date} ${k}:00 · ${v.toLocaleString()} 次`))}
     rowLabel=String(d.date).slice(5);unit='次/时';
-    title=`${d.date} 24 小时请求分布（北京时间）`;
+    title=`${d.date} 24 小时请求分布`;
   }else if(span<=31){
     list.forEach(d=>{if((d.requests||0)>max)max=d.requests||0});
     headCells=list.map(d=>`<div class="hm-h" title="${esc(d.date)}">${String(d.date).endsWith('-01')?String(d.date).slice(5):String(d.date).slice(8)}</div>`);
@@ -12994,18 +13096,17 @@ async function loadBlocks(){
     const prev=document.getElementById('blkPrev'), next=document.getElementById('blkNext');
     if(prev) prev.disabled=blkState.page<=1;
     if(next) next.disabled=blkState.page>=pages;
-    if(!t.items||!t.items.length){tb.innerHTML='<tr class="emp-row"><td colspan="9"><div class="emp"><b>暂无记录</b><span style="display:block;margin-top:4px;font-size:12.5px;color:var(--t3)">没有匹配的拦截事件</span></div></td></tr>';return}
+    if(!t.items||!t.items.length){tb.innerHTML='<tr class="emp-row"><td colspan="8"><div class="emp"><b>暂无记录</b><span style="display:block;margin-top:4px;font-size:12.5px;color:var(--t3)">没有匹配的拦截事件</span></div></td></tr>';return}
     tb.innerHTML=t.items.map(b=>{
       const ua=String(b.ua||'').trim();
       const uaShort=ua.length>60?ua.slice(0,58)+'…':ua;
       return `<tr>
       <td data-label="时间"><span class="cell-v muted mono">${fmtBeijing(b.time,'full')}</span></td>
-      <td data-label="IP 地址"><span class="cell-v mono ip-link" data-ip="${esc(b.ip)}" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600">${esc(b.ip)}</span></td>
-      <td data-label="地区"><span class="cell-v"><img class="flg" src="/admin/api/flag/${(b.country||'??').toLowerCase()}" onerror="this.style.display='none'" alt="">${esc(b.country_name||countryLabel(b.country||'??'))}</span></td>
-      <td data-label="访问域名"><span class="cell-v mono" style="font-size:12.5px;word-break:break-all" title="${esc(b.host||'')}">${b.host?esc(b.host):'<span style="color:var(--t3)">—</span>'}</span></td>
+      <td data-label="IP">${ipCell(b.ip,b.country)}</td>
+      <td data-label="访问域名"><span class="cell-v mono" style="font-size:12.5px" title="${esc(b.host||'')}">${b.host?esc(b.host):'<span style="color:var(--t3)">—</span>'}</span></td>
       <td data-label="拦截原因"><span class="cell-v"><span class="pill ${reasonClass(b.reason)}" title="${esc(b.reason_text||'')}">${esc(reasonLabel(b.reason))}</span></span></td>
       <td data-label="访问路径"><span class="cell-v" title="${esc(b.path)}">${esc(b.path)}</span></td>
-      <td data-label="User-Agent"><span class="cell-v mono" style="font-size:12px;color:var(--t2);word-break:break-all" title="${esc(ua)}">${ua?esc(uaShort):'<span style="color:var(--t3)">—</span>'}</span></td>
+      <td data-label="User-Agent"><span class="cell-v mono" style="font-size:12px;color:var(--t2)" title="${esc(ua)}">${ua?esc(uaShort):'<span style="color:var(--t3)">—</span>'}</span></td>
       <td data-label="消耗流量"><span class="cell-v" title="请求 ${fmtBytes(b.req_bytes||0)} / 响应 ${fmtBytes(b.resp_bytes||0)}">${(b.req_bytes||b.resp_bytes)?fmtBytes((b.req_bytes||0)+(b.resp_bytes||0)):'—'}</span></td>
       <td data-label="操作"><span class="cell-v"><button type="button" class="btn d s ban-ip-btn" data-ip="${esc(b.ip)}" style="padding:4px 8px;font-size:12px">拉黑</button></span></td>
     </tr>`}).join('');
@@ -13058,7 +13159,7 @@ async function loadAudit(){
       <td data-label="时间"><span class="cell-v muted mono">${fmtBeijing(a.time,'full')}</span></td>
       <td data-label="动作"><span class="cell-v"><span class="act-tag${danger[a.action]?' warn':''}">${esc(actLabel(a.action))}</span></span></td>
       <td data-label="详情"><span class="cell-v" style="word-break:break-all">${esc(a.detail||'—')}</span></td>
-      <td data-label="来源 IP"><span class="cell-v mono">${a.ip?`<span class="ip-link" data-ip="${esc(a.ip)}" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600" title="点击查看该 IP 详情">${esc(a.ip)}</span>`:'—'}</span></td>
+      <td data-label="来源 IP">${ipCell(a.ip)}</td>
     </tr>`).join('');
     tb.querySelectorAll('.ip-link').forEach(el=>el.addEventListener('click',()=>showIPDetail(el.dataset.ip)));
   }catch(e){console.error('loadAudit error:',e)}
@@ -13081,6 +13182,7 @@ function collect(){
     allowed_hosts:lines('allowedHosts'),
     prefix_routes:lines('prefixRoutes'),
     whitelist:lines('whitelist'),
+    direct_list:lines('directList'),
     ban_list:lines('banList'),
     allowed_uas:lines('allowedUAs'),
     blocked_uas:lines('blockedUAs'),
@@ -13773,7 +13875,7 @@ async function loadSpeedResults(){
     tb.innerHTML=items.map(it=>{
       const [gc,gt]=grade(it.down_mbps);
       const dt=(it.time||'').replace('T',' ').slice(0,19);
-      return `<tr><td data-label="时间">${esc(dt)}</td><td data-label="IP"><span class="cell-v mono ip-link" data-ip="${esc(it.ip)}" style="color:var(--pd);text-decoration:underline;cursor:pointer;font-weight:600">${esc(it.ip)}</span></td><td data-label="HTTP 延迟"><span class="cell-v">${it.ping_ms.toFixed(0)} ms</span></td><td data-label="抖动"><span class="cell-v">${it.jitter_ms.toFixed(0)} ms</span></td><td data-label="下载"><span class="cell-v"><b>${it.down_mbps>=100?Math.round(it.down_mbps):it.down_mbps.toFixed(1)}</b> Mbps</span></td><td data-label="上传"><span class="cell-v"><b>${it.up_mbps>=100?Math.round(it.up_mbps):(it.up_mbps||0).toFixed(1)}</b> Mbps</span></td><td data-label="评级"><span class="cell-v"><span class="grade ${gc}" style="margin-top:0">${gt}</span></span></td></tr>`;
+      return `<tr><td data-label="时间">${esc(dt)}</td><td data-label="IP">${ipCell(it.ip)}</td><td data-label="HTTP 延迟"><span class="cell-v">${it.ping_ms.toFixed(0)} ms</span></td><td data-label="抖动"><span class="cell-v">${it.jitter_ms.toFixed(0)} ms</span></td><td data-label="下载"><span class="cell-v"><b>${it.down_mbps>=100?Math.round(it.down_mbps):it.down_mbps.toFixed(1)}</b> Mbps</span></td><td data-label="上传"><span class="cell-v"><b>${it.up_mbps>=100?Math.round(it.up_mbps):(it.up_mbps||0).toFixed(1)}</b> Mbps</span></td><td data-label="评级"><span class="cell-v"><span class="grade ${gc}" style="margin-top:0">${gt}</span></span></td></tr>`;
     }).join('');
     tb.querySelectorAll('.ip-link').forEach(el=>el.addEventListener('click',()=>showIPDetail(el.dataset.ip)));
   }catch(e){
