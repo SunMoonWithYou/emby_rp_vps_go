@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.7.0"
+APP_VERSION="6.0.0"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -275,7 +275,7 @@ write_go_source() {
   cat > "$dir/main.go" <<'GO_SOURCE'
 package main
 
-// emby-proxy v5.7.0
+// emby-proxy v5.9.5
 //
 // 路径反代：把 /https://upstream/... 形式的请求转发到上游 Emby/Jellyfin。
 //
@@ -2167,6 +2167,8 @@ type DayStat struct {
 	UAClass       map[string]int64 `json:"ua_class,omitempty"`
 	UARaw         map[string]int64 `json:"ua_raw,omitempty"`
 }
+
+
 
 const uaRawCap = 100
 
@@ -5044,6 +5046,7 @@ var wsUpgrader = websocket.Upgrader{
 
 var statDropped atomic.Int64
 
+
 func pruneTopN[K comparable](m map[K]int64, n int) {
 	if len(m) <= n {
 		return
@@ -7699,7 +7702,7 @@ func pwaManifestJSON() []byte {
 	m := map[string]any{
 		"name":             "Emby Proxy 管理后台",
 		"short_name":       "Emby Proxy",
-		"description":      "Emby 路径反代 v5.7.0 管理控制台",
+		"description":      "Emby 路径反代 v5.9.5 管理控制台",
 		"start_url":        "/admin/splash",
 		"scope":            "/admin/",
 		"display":          "standalone",
@@ -7898,7 +7901,7 @@ func diskUsage(path string) (diskSpace, error) {
 	}, nil
 }
 
-const appVersionStr = "5.7.0"
+const appVersionStr = "5.9.5"
 
 func activeSessionCount() int {
 	now := time.Now()
@@ -8026,8 +8029,8 @@ func adminHandler() http.HandlerFunc {
 			http.Error(w, "提交的配置格式有误，请检查各项输入后重新保存", http.StatusBadRequest)
 			return
 		}
-		oldCfg := currentCfg()
 		newCfg := &req
+		oldCfg := currentCfg()
 		if err := validateAdminAllow(newCfg.AdminAllow, getClientIP(r)); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -8419,7 +8422,9 @@ func adminHandler() http.HandlerFunc {
 			"items": items, "total": len(all), "returned": len(items),
 		})
 	})
-	mux.HandleFunc("/admin/api/ip-detail", func(w http.ResponseWriter, r *http.Request) {
+
+
+mux.HandleFunc("/admin/api/ip-detail", func(w http.ResponseWriter, r *http.Request) {
 		ip := strings.TrimSpace(r.URL.Query().Get("ip"))
 		if ip == "" || net.ParseIP(ip) == nil {
 			http.Error(w, "IP 地址格式无效，请输入合法的 IPv4/IPv6 地址", http.StatusBadRequest)
@@ -8991,7 +8996,9 @@ func runServer(port int, adminUser, adminPass, dbFile string) {
 	loadSpeedTokens()
 	loadReportRecords()
 	startDiskLogFlusher()
-	defer flushAllDiskLogs() // 退出前把内存待写缓冲全部落盘
+	defer func() {
+		flushAllDiskLogs() // 退出前把内存待写缓冲全部落盘
+	}()
 	startReportRecordCleaner()
 	startSpeedTokenCleaner()
 	startStatsWorker()
@@ -9951,7 +9958,8 @@ func registerExtraRoutes(mux *http.ServeMux) {
 	})
 
 	mux.HandleFunc("/admin/api/config/export", func(w http.ResponseWriter, r *http.Request) {
-		b, err := json.MarshalIndent(currentCfg(), "", "  ")
+		c := *currentCfg()
+		b, err := json.MarshalIndent(&c, "", "  ")
 		if err != nil {
 			http.Error(w, "导出失败", http.StatusInternalServerError)
 			return
@@ -11603,6 +11611,8 @@ td[data-label="时间"] .cell-v{white-space:nowrap}
 <div class="table-wrap"><table><thead><tr><th>时间</th><th>IP</th><th>客户端</th><th>上游主机</th><th>路径</th></tr></thead><tbody id="rtTable"></tbody></table></div>
 </div>
 </section>
+
+
 
 <section id="routewatch" class="pg">
 <div class="card" id="rwVerdictCard" style="margin-bottom:18px">
@@ -13391,7 +13401,7 @@ async function loadBlocks(){
 }
 
 const audState={page:1,size:50,total:0};
-const ACT_LABEL={login:'登录',change_password:'修改密码',save_config:'保存配置',ban_ip:'拉黑 IP',clear_stats:'清空统计',speed_create:'生成测速链接',speed_delete:'删除测速链接',report_test:'手动上报',report_daily:'发送昨日统计',report_retry:'补传上报',report_clear:'清空上报快照',report_clear_records:'清空上报记录',backup_db:'下载数据库',config_export:'导出配置',config_import:'导入配置',blocks_export:'导出拦截记录'};
+const ACT_LABEL={login:'登录',change_password:'修改密码',save_config:'保存配置',ban_ip:'拉黑 IP',clear_stats:'清空统计',speed_create:'生成测速链接',speed_delete:'删除测速链接',report_test:'手动上报',report_daily:'发送昨日统计',report_retry:'补传上报',report_clear:'清空上报快照',report_clear_records:'清空上报记录',backup_db:'下载数据库',config_export:'导出配置',config_import:'导入配置',blocks_export:'导出拦截记录'}
 function actLabel(a){return ACT_LABEL[a]||a||'其他'}
 async function loadAudit(){
   const tb=document.getElementById('auditBody');
