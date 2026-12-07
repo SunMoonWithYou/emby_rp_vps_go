@@ -112,7 +112,8 @@ http://你的IP:8520/admin/
 - 实时请求监控
 - 规则测试（判定链可视化）
 - 黑名单 / 白名单 / 前缀路由 / Vhost 路由
-- 上报与日报配置（上报后台项目：https://github.com/SunMoonWithYou/embypanel）
+- 上报与日报配置
+  - 上报后台项目：https://github.com/SunMoonWithYou/embypanel
 - 测速链接管理
 - 配置导入导出与备份
 
