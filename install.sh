@@ -6,7 +6,7 @@
 #       sudo bash install.sh update   # 仅更新二进制
 set -euo pipefail
 
-APP_VERSION="5.6.3"
+APP_VERSION="5.7.0"
 
 # ---------- 安装路径与服务 ----------
 SERVICE_NAME="emby-proxy"                              # systemd 服务名
@@ -275,7 +275,7 @@ write_go_source() {
   cat > "$dir/main.go" <<'GO_SOURCE'
 package main
 
-// emby-proxy v5.6.3
+// emby-proxy v5.7.0
 //
 // 路径反代：把 /https://upstream/... 形式的请求转发到上游 Emby/Jellyfin。
 //
@@ -2853,13 +2853,18 @@ type liveEvent struct {
 
 const liveCap = 80
 
+// 在线人数窗口：最近这段时间内有请求的不同 IP 算作"在线"。
+// 视频播放会持续分片请求，60 秒能覆盖正常播放间隔。
+const onlineWindow = 60 * time.Second
+
 var (
-	liveMu   sync.Mutex
-	liveBuf  []liveEvent
-	liveHead int
-	rpsCount atomic.Int64
-	rpsLast  atomic.Int64
-	liveSeq  atomic.Int64
+	liveMu     sync.Mutex
+	liveBuf    []liveEvent
+	liveHead   int
+	liveIPs    = map[string]time.Time{} // IP → 最后一次活跃时间（仅 WS 订阅期间收集）
+	rpsCount   atomic.Int64
+	rpsLast    atomic.Int64
+	liveSeq    atomic.Int64
 )
 
 // 向实时面板推一条访问事件；无订阅者时直接跳过。
@@ -2877,6 +2882,8 @@ func pushLiveEvent(ip, country, host, path, ua string) {
 	} else {
 		rpsCount.Add(1)
 	}
+	// 在线人数：记录该 IP 的最后活跃时间（同一 IP 多次请求只算一个）
+	liveIPs[ip] = now
 	raw := ua
 	if len(raw) > 180 {
 		raw = raw[:180] + "…"
@@ -2905,12 +2912,13 @@ func clearLive() {
 	liveMu.Lock()
 	liveBuf = nil
 	liveHead = 0
+	liveIPs = map[string]time.Time{}
 	liveMu.Unlock()
 	rpsCount.Store(0)
 }
 
-// 拍一份实时事件、并发数与当前 RPS。
-func snapshotLive() (events []liveEvent, conc int64, rps int64) {
+// 拍一份实时事件、并发数、当前 RPS 与在线人数（最近 60 秒活跃 IP 数）。
+func snapshotLive() (events []liveEvent, conc int64, rps int64, online int) {
 	liveMu.Lock()
 	n := len(liveBuf)
 	events = make([]liveEvent, n)
@@ -2920,11 +2928,19 @@ func snapshotLive() (events []liveEvent, conc int64, rps int64) {
 	} else {
 		copy(events, liveBuf)
 	}
+	// 统计在线 IP，顺手清理过期条目，避免长时间运行 map 无限增长
+	now := time.Now()
+	for ip, last := range liveIPs {
+		if now.Sub(last) > onlineWindow {
+			delete(liveIPs, ip)
+		}
+	}
+	online = len(liveIPs)
 	liveMu.Unlock()
 	for i, j := 0, len(events)-1; i < j; i, j = i+1, j-1 {
 		events[i], events[j] = events[j], events[i]
 	}
-	return events, concurrent.Load(), rpsCount.Load()
+	return events, concurrent.Load(), rpsCount.Load(), online
 }
 
 // 当前采样到的收发速率（字节/秒）。
@@ -7683,7 +7699,7 @@ func pwaManifestJSON() []byte {
 	m := map[string]any{
 		"name":             "Emby Proxy 管理后台",
 		"short_name":       "Emby Proxy",
-		"description":      "Emby 路径反代 v5.6.3 管理控制台",
+		"description":      "Emby 路径反代 v5.7.0 管理控制台",
 		"start_url":        "/admin/splash",
 		"scope":            "/admin/",
 		"display":          "standalone",
@@ -7882,7 +7898,7 @@ func diskUsage(path string) (diskSpace, error) {
 	}, nil
 }
 
-const appVersionStr = "5.6.3"
+const appVersionStr = "5.7.0"
 
 func activeSessionCount() int {
 	now := time.Now()
@@ -8139,7 +8155,7 @@ func adminHandler() http.HandlerFunc {
 		for {
 			select {
 			case <-tick.C:
-				events, conc, rps := snapshotLive()
+				events, conc, rps, online := snapshotLive()
 				ns := getNetSpeed()
 				var delta []liveEvent
 				for _, e := range events {
@@ -8152,6 +8168,7 @@ func adminHandler() http.HandlerFunc {
 				}
 				msg := map[string]any{
 					"concurrent": conc,
+					"online":     online,
 					"rps":        rps,
 					"rx_bps":     ns.RxBps,
 					"tx_bps":     ns.TxBps,
@@ -11576,7 +11593,7 @@ td[data-label="时间"] .cell-v{white-space:nowrap}
 </section>
 <section id="realtime" class="pg">
 <div class="sg" style="margin-bottom:18px">
-  <div class="stc b"><div class="sl">当前并发</div><div class="sv" id="rtConc">-</div><div class="ss">正在处理的请求</div></div>
+  <div class="stc b"><div class="sl">实时在线</div><div class="sv" id="rtOnline">-</div><div class="ss">最近 60 秒活跃 IP</div></div>
   <div class="stc g"><div class="sl">每秒请求</div><div class="sv" id="rtRps">-</div><div class="ss">最近 1 秒</div></div>
   <div class="stc rx"><div class="sl">↓ 下行</div><div class="sv" id="rtRx">-</div><div class="ss">从上游接收的速率</div></div>
   <div class="stc tx"><div class="sl">↑ 上行</div><div class="sv" id="rtTx">-</div><div class="ss">发送给用户的速率</div></div>
@@ -12144,7 +12161,7 @@ function ipCell(ip, country){
 const pageTitles={overview:'概览',traffic:'流量请求',realtime:'实时监控',routewatch:'分流收口',blocks:'拦截记录',audit:'操作记录',speedm:'测速管理',report:'数据上报',settings:'网关设置'};
 let blocksTimer=null, realtimeWS=null, reportTimer=null, routeWatchTimer=null;
 function clearRealtimeUI(){
-  const ids=['rtConc','rtRps','rtRx','rtTx'];
+  const ids=['rtOnline','rtRps','rtRx','rtTx'];
   ids.forEach(id=>{const el=document.getElementById(id);if(el)el.textContent='-';});
   const tb=document.getElementById('rtTable'); if(tb) tb.innerHTML='';
   const st=document.getElementById('rtStatus'); if(st) st.textContent='已退出，数据已清空';
@@ -12319,7 +12336,7 @@ function connectRealtime(){
   ws.onmessage=(ev)=>{
     try{
       const d=JSON.parse(ev.data);
-      document.getElementById('rtConc').textContent=(d.concurrent||0).toLocaleString();
+      document.getElementById('rtOnline').textContent=(d.online||0).toLocaleString();
       document.getElementById('rtRps').textContent=(d.rps||0).toLocaleString();
       document.getElementById('rtRx').textContent=fmtBytes(d.rx_bps||0)+'/s';
       document.getElementById('rtTx').textContent=fmtBytes(d.tx_bps||0)+'/s';
